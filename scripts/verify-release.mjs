@@ -52,6 +52,8 @@ const runtimeMarkers = [
   ['过期垃圾回收', 'cleanupExpiredTrash'],
   ['备份谱页数量校验', 'pageCount'],
   ['PDF 资源释放', 'pdf.destroy'],
+  ['横屏滑动翻页', 'handleLandscapeSwipe'],
+  ['阅读控件自动隐藏', 'scheduleChromeHide'],
   ['永久删除垃圾记录', 'purgeTrash'],
 ]
 for (const [label, marker] of runtimeMarkers) {
