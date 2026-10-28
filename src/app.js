@@ -303,6 +303,7 @@ function openImportPreview(files) {
 function closeImportPreview() { els.importModal.hidden = true; state.pendingFiles = [] }
 async function createSongFromPendingFiles() {
   const files = state.pendingFiles.slice(); if (!files.length) return
+  if (!files.some((file) => fileKind(file))) { closeImportPreview(); return setStatus('没有可导入的谱页文件，请选择图片、PDF、GP、MusicXML 或 AlphaTex', true) }
   const title = stripExt(files[0].name) || '新曲目'
   const song = { id: uid('song'), title, note: '', lastPageId: null, lastScrollTop: 0, createdAt: Date.now(), updatedAt: Date.now(), pages: [] }
   state.songs = [song, ...state.songs]; state.currentSongId = song.id; saveSongs(); closeImportPreview(); renderLibrary(); await addFilesToCurrentSong(files)
