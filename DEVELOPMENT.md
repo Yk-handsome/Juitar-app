@@ -215,6 +215,14 @@ $bt = "$env:ANDROID_SDK_ROOT/build-tools/36.0.0"
 adb devices -l
 ~~~
 
+自动选择真实手机并执行 Android smoke：
+
+```powershell
+npm run verify:device
+```
+
+这个命令会排除 `emulator-*` 和 `sdk_gphone`；没有真实手机在线时会直接提示连接 USB 调试设备。
+
 安装和启动：
 
 ~~~powershell
