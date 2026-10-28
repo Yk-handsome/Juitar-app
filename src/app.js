@@ -279,7 +279,7 @@ async function renderSong(song) {
     }
   }
   if (token === state.renderToken) {
-    setKind(state.hasVector ? 'vector' : (song.pages[0]?.type || 'image')); setStatus(song.pages.length + ' 个谱页已打开' + (failedPages ? '，' + failedPages + ' 页需要重新导入' : ''))
+    setKind(state.hasVector ? 'vector' : (song.pages[0]?.type || 'image')); setStatus(song.pages.length + ' 个谱页已打开' + (failedPages ? '，' + failedPages + ' 页需要重新导入' : ''), failedPages > 0)
     requestAnimationFrame(() => { els.scroll.scrollTop = Number(song.lastScrollTop) || 0; renderPageStrip(song); updateProgress() })
   }
 }
