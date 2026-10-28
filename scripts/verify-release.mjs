@@ -57,6 +57,7 @@ const runtimeMarkers = [
   ['PDF 分段渲染', 'requestIdleCallback'],
   ['曲目封面替换', 'changeCover'],
   ['封面备份恢复', 'coverBlobId'],
+  ['封面缺失提示', 'coverMissing'],
   ['永久删除垃圾记录', 'purgeTrash'],
 ]
 for (const [label, marker] of runtimeMarkers) {
