@@ -72,6 +72,7 @@ const state = {
   immersive: false,
   trash: rawTrash.filter((item) => Number(item.deletedAt || 0) >= trashCutoff),
   pdfjsPromise: null,
+  swipeStart: null,
 }
 
 if (!state.currentSongId || !state.songs.some((song) => song.id === state.currentSongId)) state.currentSongId = state.songs[0].id
@@ -199,6 +200,12 @@ function updateProgress() {
   els.pageStrip.querySelectorAll('[data-page-jump]').forEach((button) => button.classList.toggle('active', button.dataset.pageJump === state.currentPageId))
   clearTimeout(state.scrollSaveTimer)
   state.scrollSaveTimer = setTimeout(saveSongs, 350)
+}
+function handleLandscapeSwipe(event) {
+  if (!document.documentElement.classList.contains('landscape-mode') || !state.swipeStart || !event.changedTouches?.[0]) return
+  const touch = event.changedTouches[0]; const dx = touch.clientX - state.swipeStart.x; const dy = touch.clientY - state.swipeStart.y; state.swipeStart = null
+  if (Math.abs(dx) < 48 || Math.abs(dx) <= Math.abs(dy)) return
+  const pages = currentSong().pages; const index = pages.findIndex((page) => page.id === state.currentPageId); const next = Math.max(0, Math.min(pages.length - 1, index + (dx < 0 ? 1 : -1))); if (next !== index && pages[next]) jumpToPage(pages[next].id)
 }
 function goToPage(delta) {
   const pages = Array.from(els.host.querySelectorAll('.score-page')); if (!pages.length) return
@@ -501,6 +508,8 @@ document.querySelector('#libraryButton').addEventListener('click', openLibrary)
 document.querySelector('#closeLibrary').addEventListener('click', closeLibrary)
 document.querySelector('#newSongButton').addEventListener('click', openNewSong)
 els.librarySearch.addEventListener('input', () => { state.libraryQuery = els.librarySearch.value; renderLibrary() })
+els.scroll.addEventListener('touchstart', (event) => { if (document.documentElement.classList.contains('landscape-mode') && event.touches?.[0]) state.swipeStart = { x: event.touches[0].clientX, y: event.touches[0].clientY } }, { passive: true })
+els.scroll.addEventListener('touchend', handleLandscapeSwipe, { passive: true })
 els.library.querySelectorAll('[data-library-filter]').forEach((button) => button.addEventListener('click', () => { state.libraryFilter = button.dataset.libraryFilter; renderLibrary() }))
 els.renameSong.addEventListener('click', openRenameSong)
 els.deleteSong.addEventListener('click', deleteCurrentSong)
