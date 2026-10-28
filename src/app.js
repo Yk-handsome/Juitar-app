@@ -202,7 +202,8 @@ function appendImagePage(page, blob, index) {
 function appendMissingPage(page, index, message = '谱页文件不可用') {
   const stage = document.createElement('section'); stage.className = 'score-page missing-page'; stage.dataset.pageId = page.id
   const label = document.createElement('div'); label.className = 'page-label'; label.textContent = (page.type || '谱页').toUpperCase() + ' · ' + (index + 1)
-  stage.innerHTML = '<div class="missing-page-copy"><strong>' + escapeHtml(page.name || '未命名谱页') + '</strong><p>' + escapeHtml(message) + '</p><small>请重新导入这一页，或从备份恢复曲目。</small></div>'
+  stage.innerHTML = '<div class="missing-page-copy"><strong>' + escapeHtml(page.name || '未命名谱页') + '</strong><p>' + escapeHtml(message) + '</p><small>请重新导入这一页，或从备份恢复曲目。</small><button class="missing-reimport" type="button">重新导入谱页</button></div>'
+  stage.querySelector('.missing-reimport').addEventListener('click', () => { els.file.click(); setStatus('请选择要加入《' + currentSong().title + '》的谱页文件') })
   stage.prepend(label); els.host.append(stage)
 }
 async function appendPdfPage(page, blob, index) {
