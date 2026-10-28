@@ -83,7 +83,18 @@ async function cleanupExpiredTrash() {
   }
   localStorage.setItem(TRASH_KEY, JSON.stringify(state.trash))
 }
-cleanupExpiredTrash()
+async function cleanupOrphanBlobs() {
+  const db = await openDb('juitar-v3'); if (!db) return
+  const referenced = new Set()
+  for (const song of state.songs) for (const page of song.pages || []) if (page.blobId) referenced.add(page.blobId)
+  for (const entry of state.trash) for (const page of entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])) if (page?.blobId) referenced.add(page.blobId)
+  await new Promise((resolve) => {
+    const tx = db.transaction('files', 'readwrite'); const store = tx.objectStore('files'); const request = store.getAllKeys()
+    request.onsuccess = () => { for (const key of request.result) if (!referenced.has(String(key))) store.delete(key) }
+    request.onerror = resolve; tx.oncomplete = resolve; tx.onerror = resolve
+  })
+}
+cleanupExpiredTrash().then(cleanupOrphanBlobs)
 
 const app = document.querySelector('#app')
 const bootFallback = document.querySelector('#bootFallback')
