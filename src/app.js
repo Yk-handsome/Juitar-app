@@ -242,37 +242,44 @@ async function appendVectorPage(page, blob, index, token) {
   const stage = document.createElement('section'); stage.className = 'score-page score-vector-page'; stage.dataset.pageId = page.id
   const label = document.createElement('div'); label.className = 'page-label'; label.textContent = page.type.toUpperCase() + ' · ' + (index + 1)
   const host = document.createElement('div'); host.className = 'vector-host'; stage.append(label, host); els.host.append(stage)
-  const api = createAlphaTabApi(host, page.type, token); state.api = api; state.hasVector = true
+  const api = createAlphaTabApi(host, page.type, token); state.api = api
   const rendered = new Promise((resolve) => {
     let settled = false
-    const finish = () => { if (settled) return; settled = true; resolve() }
-    api.renderFinished.on(finish)
-    api.error.on(finish)
-    setTimeout(finish, 12000)
+    const finish = (ok) => { if (settled) return; settled = true; resolve(ok) }
+    api.renderFinished.on(() => finish(true))
+    api.error.on(() => finish(false))
+    setTimeout(() => finish(false), 12000)
   })
   if (page.type === 'alphatex') {
     const text = page.text || (blob ? await blob.text() : DEFAULT_TEX); api.tex(text)
   } else if (blob) {
     api.load(new Uint8Array(await blob.arrayBuffer()))
   }
-  await rendered
+  const ok = await rendered
+  if (!ok) stage.remove()
+  return ok
 }
 async function renderSong(song) {
   clearScore(); setTitle(song.title); setStatus('正在打开《' + song.title + '》…')
   const token = ++state.renderToken
   if (!song.pages.length) { setKind('image'); els.host.innerHTML = '<div class="empty-score"><strong>还没有谱页</strong><p>点击顶部“＋ 添加谱页”，一次选择多张图片。</p></div>'; return }
+  let failedPages = 0
   for (let index = 0; index < song.pages.length; index += 1) {
     const page = song.pages[index]; const blob = page.blobId ? await readBlob(page.blobId) : null
     if (token !== state.renderToken) return
-    if (page.type === 'image') { if (blob) appendImagePage(page, blob, index); else appendMissingPage(page, index) }
-    else if (page.type === 'pdf') { if (blob) await appendPdfPage(page, blob, index); else appendMissingPage(page, index) }
-    else if (['gp', 'musicxml', 'alphatex'].includes(page.type)) {
-      if (page.type === 'alphatex' || blob) await appendVectorPage(page, blob, index, token)
-      else appendMissingPage(page, index, '矢量谱文件不可用')
+    try {
+      if (page.type === 'image') { if (blob) appendImagePage(page, blob, index); else { failedPages += 1; appendMissingPage(page, index) } }
+      else if (page.type === 'pdf') { if (blob) await appendPdfPage(page, blob, index); else { failedPages += 1; appendMissingPage(page, index) } }
+      else if (['gp', 'musicxml', 'alphatex'].includes(page.type)) {
+        if (page.type === 'alphatex' || blob) { if (!await appendVectorPage(page, blob, index, token)) { failedPages += 1; appendMissingPage(page, index, '谱面渲染失败，请重新导入文件') } }
+        else { failedPages += 1; appendMissingPage(page, index, '矢量谱文件不可用') }
+      } else { failedPages += 1; appendMissingPage(page, index, '暂不支持此谱页格式') }
+    } catch (error) {
+      failedPages += 1; appendMissingPage(page, index, '加载失败：' + (error?.message || '文件可能已损坏'))
     }
   }
   if (token === state.renderToken) {
-    setKind(state.hasVector ? 'vector' : (song.pages[0]?.type || 'image')); setStatus(song.pages.length + ' 个谱页已打开')
+    setKind(state.hasVector ? 'vector' : (song.pages[0]?.type || 'image')); setStatus(song.pages.length + ' 个谱页已打开' + (failedPages ? '，' + failedPages + ' 页需要重新导入' : ''))
     requestAnimationFrame(() => { els.scroll.scrollTop = Number(song.lastScrollTop) || 0; renderPageStrip(song); updateProgress() })
   }
 }
