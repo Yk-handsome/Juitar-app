@@ -404,10 +404,10 @@ async function importZipFile(file) {
       const source = songData.pages[index]; const page = { ...source, id: uid('page') }
       const prefix = 'pages/' + String(index + 1).padStart(3, '0') + '-'
       const path = Object.keys(files).find((name) => name.startsWith(prefix))
-      if (path) { page.blobId = uid('blob'); const mime = page.type === 'image' ? 'image/' + (page.name.toLowerCase().endsWith('.png') ? 'png' : 'jpeg') : page.type === 'pdf' ? 'application/pdf' : 'application/octet-stream'; await saveBlob(page.blobId, new File([files[path]], page.name, { type: mime })) }
+      if (path) { page.blobId = uid('blob'); const mime = page.type === 'image' ? 'image/' + (page.name.toLowerCase().endsWith('.png') ? 'png' : 'jpeg') : page.type === 'pdf' ? 'application/pdf' : 'application/octet-stream'; await saveBlob(page.blobId, new File([files[path]], page.name, { type: mime })) } else if (page.type !== 'alphatex') page.blobId = null
       imported.pages.push(page)
     }
-    state.songs = [imported, ...state.songs]; state.currentSongId = imported.id; saveSongs(); renderLibrary(); closeLibrary(); await renderSong(imported); setStatus('备份已恢复为《' + imported.title + '》')
+    state.songs = [imported, ...state.songs]; state.currentSongId = imported.id; saveSongs(); renderLibrary(); closeLibrary(); await renderSong(imported); const missing = Array.isArray(manifest.missingPages) ? manifest.missingPages.length : imported.pages.filter((page) => page.type !== 'alphatex' && !page.blobId).length; setStatus('备份已恢复为《' + imported.title + '》' + (missing ? '，' + missing + ' 页文件缺失' : ''), missing > 0)
   } catch (error) { setStatus('备份恢复失败：' + error.message, true) }
 }
 function openLibrary() { closeNotes(); renderLibrary(); els.library.classList.add('open'); els.library.setAttribute('aria-hidden', 'false'); els.scrim.hidden = false }
