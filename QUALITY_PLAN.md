@@ -72,6 +72,7 @@ Juitar 是本地优先的移动吉他谱夹。完整用户流程是：
 - manifest.json 和 schemaVersion。
 - ZIP 格式校验。
 - ZIP 导入恢复。
+- 不完整 ZIP 的缺失谱页记录、恢复提示和错误页展示。
 - 曲目和谱页最近删除。
 - 稳定 keystore。
 - 旧 Blob 数据回退读取。
