@@ -236,7 +236,7 @@ function enablePinchZoom(stage, image) {
 function appendImagePage(page, blob, index) {
   const stage = document.createElement('section'); stage.className = 'score-page image-stage'; stage.dataset.pageId = page.id
   const label = document.createElement('div'); label.className = 'page-label'; label.textContent = '第 ' + (index + 1) + ' 页'
-  const image = document.createElement('img'); image.alt = page.name; image.draggable = false
+  const image = document.createElement('img'); image.alt = page.name; image.draggable = false; image.loading = 'lazy'; image.decoding = 'async'
   const url = URL.createObjectURL(blob); state.objectUrls.push(url); image.src = url
   stage.append(label, image); els.host.append(stage); enablePinchZoom(stage, image)
 }
