@@ -55,6 +55,8 @@ const runtimeMarkers = [
   ['横屏滑动翻页', 'handleLandscapeSwipe'],
   ['阅读控件自动隐藏', 'scheduleChromeHide'],
   ['PDF 分段渲染', 'requestIdleCallback'],
+  ['曲目封面替换', 'changeCover'],
+  ['封面备份恢复', 'coverBlobId'],
   ['永久删除垃圾记录', 'purgeTrash'],
 ]
 for (const [label, marker] of runtimeMarkers) {

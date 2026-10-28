@@ -80,10 +80,11 @@ if (!state.currentSongId || !state.songs.some((song) => song.id === state.curren
 
 async function cleanupExpiredTrash() {
   const protectedIds = new Set()
-  for (const song of state.songs) for (const page of song.pages || []) if (page.blobId) protectedIds.add(page.blobId)
-  for (const entry of state.trash) for (const page of entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])) if (page?.blobId) protectedIds.add(page.blobId)
+  for (const song of state.songs) { if (song.coverBlobId) protectedIds.add(song.coverBlobId); for (const page of song.pages || []) if (page.blobId) protectedIds.add(page.blobId) }
+  for (const entry of state.trash) { if (entry.kind === 'song' && entry.song?.coverBlobId) protectedIds.add(entry.song.coverBlobId); for (const page of entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])) if (page?.blobId) protectedIds.add(page.blobId) }
   for (const entry of rawTrash.filter((item) => Number(item.deletedAt || 0) < trashCutoff)) {
     const pages = entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])
+    if (entry.kind === 'song' && entry.song?.coverBlobId && !protectedIds.has(entry.song.coverBlobId)) await deleteBlob(entry.song.coverBlobId)
     for (const page of pages) if (page?.blobId && !protectedIds.has(page.blobId)) await deleteBlob(page.blobId)
   }
   localStorage.setItem(TRASH_KEY, JSON.stringify(state.trash))
@@ -91,8 +92,8 @@ async function cleanupExpiredTrash() {
 async function cleanupOrphanBlobs() {
   const db = await openDb('juitar-v3'); if (!db) return
   const referenced = new Set()
-  for (const song of state.songs) for (const page of song.pages || []) if (page.blobId) referenced.add(page.blobId)
-  for (const entry of state.trash) for (const page of entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])) if (page?.blobId) referenced.add(page.blobId)
+  for (const song of state.songs) { if (song.coverBlobId) referenced.add(song.coverBlobId); for (const page of song.pages || []) if (page.blobId) referenced.add(page.blobId) }
+  for (const entry of state.trash) { if (entry.kind === 'song' && entry.song?.coverBlobId) referenced.add(entry.song.coverBlobId); for (const page of entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])) if (page?.blobId) referenced.add(page.blobId) }
   await new Promise((resolve) => {
     const tx = db.transaction('files', 'readwrite'); const store = tx.objectStore('files'); const request = store.getAllKeys()
     request.onsuccess = () => { for (const key of request.result) if (!referenced.has(String(key))) store.delete(key) }
@@ -108,7 +109,7 @@ app.innerHTML = '\
     <button class="icon-button" id="libraryButton" aria-label="打开谱夹">📁 <span>谱夹</span></button>\
     <div class="current-title" id="songTitle"></div>\
     <button class="import-button" id="importButton" title="支持 JPG、PNG、PDF、GP3/4/5、GPX、MusicXML、AlphaTex">＋ 添加谱页</button>\
-    <input id="fileInput" type="file" hidden multiple accept=".jpg,.jpeg,.png,.pdf,.gp3,.gp4,.gp5,.gpx,.xml,.musicxml,.atex,image/jpeg,image/png,application/pdf,application/octet-stream,application/xml,text/xml,text/x-alphatex" /><input id="zipInput" type="file" hidden accept=".zip,application/zip" />\
+    <input id="fileInput" type="file" hidden multiple accept=".jpg,.jpeg,.png,.pdf,.gp3,.gp4,.gp5,.gpx,.xml,.musicxml,.atex,image/jpeg,image/png,application/pdf,application/octet-stream,application/xml,text/xml,text/x-alphatex" /><input id="zipInput" type="file" hidden accept=".zip,application/zip" /><input id="coverInput" type="file" hidden accept="image/jpeg,image/png,.jpg,.jpeg,.png" />\
   </header>\
   <main class="score-main"><div class="score-scroll" id="scoreScroll"><div class="score-host" id="scoreHost" aria-live="polite"></div></div></main>\
   <div class="score-status" id="scoreStatus"></div><div class="score-progress" id="scoreProgress">第 1 / 1 页</div>\
@@ -119,7 +120,7 @@ app.innerHTML = '\
   </div>\
   <button class="note-fab" id="noteFab" aria-label="打开笔记">📝</button>\
   <div class="drawer-scrim" id="drawerScrim" hidden></div>\
-  <aside class="library-drawer" id="libraryDrawer" aria-hidden="true"><div class="drawer-head"><strong>我的谱夹</strong><button class="close-button" id="closeLibrary" aria-label="关闭">×</button></div><button class="new-song-button" id="newSongButton">＋ 新建曲子</button><section class="recent-strip" id="recentStrip"></section><div class="library-tools"><input id="librarySearch" type="search" placeholder="搜索曲目" /><button data-library-filter="all" class="active">全部</button><button data-library-filter="recent">最近</button><button data-library-filter="favorite">收藏</button></div><p class="drawer-hint">选择曲目继续阅读，也可以在下面管理当前曲目。</p><div class="library-list" id="libraryList"></div><section class="song-meta" id="songMeta"><div class="song-meta-head"><strong>曲目资料</strong><span>自动保存</span></div><div class="song-meta-grid"><label>作者<input id="songAuthor" /></label><label>调弦<input id="songTuning" placeholder="Standard" /></label><label>变调夹<input id="songCapo" type="number" min="0" max="24" /></label><label>默认 BPM<input id="songDefaultBpm" type="number" min="40" max="240" /></label></div></section><section class="page-manager" id="pageManager"></section><section class="library-actions"><button id="renameSongButton">重命名当前曲目</button><button id="deleteSongButton">删除当前曲目</button><button id="exportZipButton">导出曲目备份</button><button id="importZipButton">导入曲目备份</button><button id="recentDeleteButton">最近删除</button><button id="wakeLockButton">保持屏幕常亮</button><button id="immersiveButton">沉浸模式</button></section><section class="trash-panel" id="trashPanel" hidden></section></aside>\
+  <aside class="library-drawer" id="libraryDrawer" aria-hidden="true"><div class="drawer-head"><strong>我的谱夹</strong><button class="close-button" id="closeLibrary" aria-label="关闭">×</button></div><button class="new-song-button" id="newSongButton">＋ 新建曲子</button><section class="recent-strip" id="recentStrip"></section><div class="library-tools"><input id="librarySearch" type="search" placeholder="搜索曲目" /><button data-library-filter="all" class="active">全部</button><button data-library-filter="recent">最近</button><button data-library-filter="favorite">收藏</button></div><p class="drawer-hint">选择曲目继续阅读，也可以在下面管理当前曲目。</p><div class="library-list" id="libraryList"></div><section class="song-meta" id="songMeta"><div class="song-meta-head"><strong>曲目资料</strong><span>自动保存</span></div><div class="song-meta-grid"><label>作者<input id="songAuthor" /></label><label>调弦<input id="songTuning" placeholder="Standard" /></label><label>变调夹<input id="songCapo" type="number" min="0" max="24" /></label><label>默认 BPM<input id="songDefaultBpm" type="number" min="40" max="240" /></label></div></section><section class="page-manager" id="pageManager"></section><section class="library-actions"><button id="renameSongButton">重命名当前曲目</button><button id="changeCoverButton">更换曲目封面</button><button id="deleteSongButton">删除当前曲目</button><button id="exportZipButton">导出曲目备份</button><button id="importZipButton">导入曲目备份</button><button id="recentDeleteButton">最近删除</button><button id="wakeLockButton">保持屏幕常亮</button><button id="immersiveButton">沉浸模式</button></section><section class="trash-panel" id="trashPanel" hidden></section></aside>\
   <aside class="note-drawer" id="noteDrawer" aria-hidden="true"><div class="drawer-handle"></div><div class="note-head"><strong>《<span id="noteSongTitle"></span>》笔记</strong><span id="noteSaved">自动保存</span></div><textarea id="noteEditor" placeholder="写下练习感受、指法、难点或下次要注意的地方…"></textarea><div class="note-footer"><button class="note-anchor" id="restorePositionButton">回到上次阅读位置</button><span>点击遮罩或下滑收起</span></div></aside>\
   <div class="import-modal" id="importModal" hidden><div class="import-card"><div class="new-song-head"><strong>导入谱页</strong><button class="close-button" id="cancelImport" aria-label="关闭">×</button></div><p>支持图片、PDF、GP3/4/5、GPX、MusicXML 和 AlphaTex；一次可以选择多张谱页。</p><p>已选择 <span id="importCount">0</span> 个文件。请选择放入位置。</p><div class="import-file-list" id="importFileList"></div><div class="new-song-actions"><button class="secondary-button" id="importAsNew">新建曲目并加入</button><button class="primary-button" id="importIntoCurrent">加入当前曲目</button></div></div></div>\
   <div class="new-song-modal" id="newSongModal" hidden><div class="new-song-card"><div class="new-song-head"><strong id="songModalTitle">新建曲子</strong><button class="close-button" id="cancelNewSong" aria-label="关闭">×</button></div><p id="songModalHint">新曲目会先带一份可直接查看的六线谱模板，之后可以继续添加多张谱页。</p><label for="newSongName">曲名</label><input id="newSongName" type="text" maxlength="80" placeholder="例如：Hotel California" /><div class="new-song-actions"><button class="secondary-button" id="cancelNewSongBottom">取消</button><button class="primary-button" id="createNewSong">创建并打开</button></div></div></div>'
@@ -130,7 +131,7 @@ const els = {
   player: document.querySelector('#floatPlayer'), play: document.querySelector('#playButton'), bpm: document.querySelector('#bpmValue'), progress: document.querySelector('#scoreProgress'), pageStrip: document.querySelector('#pageStrip'), landscapePage: document.querySelector('#landscapePage'),
   library: document.querySelector('#libraryDrawer'), libraryList: document.querySelector('#libraryList'), recentStrip: document.querySelector('#recentStrip'), scrim: document.querySelector('#drawerScrim'),
   noteDrawer: document.querySelector('#noteDrawer'), noteEditor: document.querySelector('#noteEditor'), noteSaved: document.querySelector('#noteSaved'),
-  newSongModal: document.querySelector('#newSongModal'), newSongName: document.querySelector('#newSongName'), songModalTitle: document.querySelector('#songModalTitle'), songModalHint: document.querySelector('#songModalHint'), songMeta: document.querySelector('#songMeta'), author: document.querySelector('#songAuthor'), tuning: document.querySelector('#songTuning'), capo: document.querySelector('#songCapo'), defaultBpm: document.querySelector('#songDefaultBpm'), pageManager: document.querySelector('#pageManager'), trashPanel: document.querySelector('#trashPanel'), importModal: document.querySelector('#importModal'), importFileList: document.querySelector('#importFileList'), importCount: document.querySelector('#importCount'), librarySearch: document.querySelector('#librarySearch'), renameSong: document.querySelector('#renameSongButton'), deleteSong: document.querySelector('#deleteSongButton'), exportZip: document.querySelector('#exportZipButton'), importZip: document.querySelector('#importZipButton'), recentDelete: document.querySelector('#recentDeleteButton'), zipFile: document.querySelector('#zipInput'), wakeLock: document.querySelector('#wakeLockButton'), immersive: document.querySelector('#immersiveButton'),
+  newSongModal: document.querySelector('#newSongModal'), newSongName: document.querySelector('#newSongName'), songModalTitle: document.querySelector('#songModalTitle'), songModalHint: document.querySelector('#songModalHint'), songMeta: document.querySelector('#songMeta'), author: document.querySelector('#songAuthor'), tuning: document.querySelector('#songTuning'), capo: document.querySelector('#songCapo'), defaultBpm: document.querySelector('#songDefaultBpm'), pageManager: document.querySelector('#pageManager'), trashPanel: document.querySelector('#trashPanel'), importModal: document.querySelector('#importModal'), importFileList: document.querySelector('#importFileList'), importCount: document.querySelector('#importCount'), librarySearch: document.querySelector('#librarySearch'), renameSong: document.querySelector('#renameSongButton'), changeCover: document.querySelector('#changeCoverButton'), coverFile: document.querySelector('#coverInput'), deleteSong: document.querySelector('#deleteSongButton'), exportZip: document.querySelector('#exportZipButton'), importZip: document.querySelector('#importZipButton'), recentDelete: document.querySelector('#recentDeleteButton'), zipFile: document.querySelector('#zipInput'), wakeLock: document.querySelector('#wakeLockButton'), immersive: document.querySelector('#immersiveButton'),
 }
 
 function currentSong() { return state.songs.find((song) => song.id === state.currentSongId) || state.songs[0] }
@@ -403,7 +404,10 @@ function renderLibrary() {
   els.pageManager.querySelector('[data-favorite-song]')?.addEventListener('click', () => { current.favorite = !current.favorite; saveSongs(); renderLibrary() })
   els.library.querySelectorAll('[data-library-filter]').forEach((button) => button.classList.toggle('active', button.dataset.libraryFilter === state.libraryFilter))
   renderTrash()
-  hydrateThumbnails(songs, current)
+  hydrateThumbnails(songs, current); hydrateSongCovers(songs)
+}
+async function hydrateSongCovers(songs) {
+  for (const song of songs) { if (!song.coverBlobId) continue; const target = els.libraryList.querySelector('[data-song-thumb="' + song.id + '"]'); const blob = await readBlob(song.coverBlobId); if (!target || !blob) continue; const url = URL.createObjectURL(blob); state.thumbnailUrls.push(url); target.style.backgroundImage = 'url("' + url + '")'; target.classList.add('has-image') }
 }
 async function hydrateThumbnails(songs, current) {
   const thumbPages = []
@@ -434,8 +438,9 @@ function restoreTrash(id) {
 }
 async function purgeTrash(id) {
   const item = state.trash.find((entry) => entry.id === id); if (!item || !window.confirm('永久删除后无法恢复，确定继续吗？')) return
-  const protectedIds = new Set(); for (const song of state.songs) for (const page of song.pages || []) if (page.blobId) protectedIds.add(page.blobId); for (const entry of state.trash) if (entry.id !== id) for (const page of entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])) if (page?.blobId) protectedIds.add(page.blobId)
+  const protectedIds = new Set(); for (const song of state.songs) { if (song.coverBlobId) protectedIds.add(song.coverBlobId); for (const page of song.pages || []) if (page.blobId) protectedIds.add(page.blobId) } for (const entry of state.trash) if (entry.id !== id) { if (entry.kind === 'song' && entry.song?.coverBlobId) protectedIds.add(entry.song.coverBlobId); for (const page of entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])) if (page?.blobId) protectedIds.add(page.blobId) }
   const pages = item.kind === 'page' ? [item.page] : (item.song?.pages || [])
+  if (item.kind === 'song' && item.song?.coverBlobId && !protectedIds.has(item.song.coverBlobId)) await deleteBlob(item.song.coverBlobId)
   for (const page of pages) if (page?.blobId && !protectedIds.has(page.blobId)) await deleteBlob(page.blobId)
   state.trash = state.trash.filter((entry) => entry.id !== id); saveSongs(); renderTrash(); setStatus('已永久删除并释放文件空间')
 }
@@ -443,6 +448,10 @@ function openRenameSong() { const song = currentSong(); state.songModalMode = 'r
 function openRenamePage(pageId) { const page = currentSong().pages.find((item) => item.id === pageId); if (!page) return; state.songModalMode = 'rename-page'; state.renamePageId = pageId; els.songModalTitle.textContent = '重命名谱页'; els.songModalHint.textContent = '给这张谱页起一个容易记住的名字。'; els.newSongName.value = page.name || ''; els.newSongModal.hidden = false; requestAnimationFrame(() => { els.newSongName.focus(); els.newSongName.select() }) }
 function scheduleChromeHide() { clearTimeout(state.chromeTimer); document.documentElement.classList.remove('auto-hide-controls'); if (!state.immersive && !document.documentElement.classList.contains('landscape-mode')) return; state.chromeTimer = setTimeout(() => document.documentElement.classList.add('auto-hide-controls'), 3200) }
 function setImmersive(enabled) { state.immersive = enabled; document.documentElement.classList.toggle('immersive-mode', enabled); els.immersive.textContent = enabled ? '退出沉浸模式' : '沉浸模式'; scheduleChromeHide() }
+async function changeCover(file) {
+  const song = currentSong(); if (!song || !file || !file.type.startsWith('image/')) return setStatus('请选择 JPG 或 PNG 图片', true)
+  const old = song.coverBlobId; song.coverBlobId = uid('cover'); await saveBlob(song.coverBlobId, file); if (old) await deleteBlob(old); song.updatedAt = Date.now(); saveSongs(); renderLibrary(); setStatus('曲目封面已更新')
+}
 async function toggleWakeLock() {
   if (state.wakeLock || state.keepAwake) { if (state.wakeLock) await state.wakeLock.release(); state.wakeLock = null; state.keepAwake = false; window.JuitarAndroid?.setKeepScreenOn(false); els.wakeLock.textContent = '保持屏幕常亮'; setStatus('已关闭屏幕常亮'); return }
   if (window.JuitarAndroid?.setKeepScreenOn) { window.JuitarAndroid.setKeepScreenOn(true); state.keepAwake = true; els.wakeLock.textContent = '关闭屏幕常亮'; setStatus('屏幕将保持常亮'); return }
@@ -453,6 +462,7 @@ async function exportZip() {
   const song = currentSong()
   if (!window.fflate?.zipSync) return setStatus('备份组件未加载', true)
   const missingPages = []; const files = { 'song.json': new TextEncoder().encode(JSON.stringify({ ...song, pages: song.pages.map(({ blobId, text, ...page }) => ({ ...page, blobId, text })) }, null, 2)), 'notes.txt': new TextEncoder().encode(song.note || '') }
+  const cover = song.coverBlobId ? await readBlob(song.coverBlobId) : null; if (cover) files['cover/cover' + (cover.type === 'image/png' ? '.png' : '.jpg')] = new Uint8Array(await cover.arrayBuffer())
   for (let index = 0; index < song.pages.length; index += 1) { const page = song.pages[index]; const blob = page.blobId ? await readBlob(page.blobId) : null; if (blob) files['pages/' + String(index + 1).padStart(3, '0') + '-' + page.name.replace(/[\\\\/]/g, '_')] = new Uint8Array(await blob.arrayBuffer()); else if (page.type !== 'alphatex') missingPages.push(page.name || ('第 ' + (index + 1) + ' 页')) }
   files['manifest.json'] = new TextEncoder().encode(JSON.stringify({ app: 'Juitar', schemaVersion: 1, exportedAt: new Date().toISOString(), pageCount: song.pages.length, missingPages }, null, 2))
   const zipped = window.fflate.zipSync(files, { level: 6 }); const url = URL.createObjectURL(new Blob([zipped], { type: 'application/zip' })); const link = document.createElement('a'); link.href = url; link.download = song.title + '-备份.zip'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); setStatus('曲目备份已导出' + (missingPages.length ? '，' + missingPages.length + ' 页文件缺失' : ''), missingPages.length > 0)
@@ -471,6 +481,7 @@ async function importZipFile(file) {
     const baseTitle = songData.title + '（恢复）'; let restoredTitle = baseTitle; let suffix = 2
     while (state.songs.some((song) => song.title === restoredTitle)) restoredTitle = baseTitle + ' ' + suffix++
     const imported = { ...songData, id: uid('song'), title: restoredTitle, lastPageId: null, lastScrollTop: 0, lastOpenedAt: Date.now(), updatedAt: Date.now(), pages: [] }
+    const coverPath = Object.keys(files).find((name) => name.startsWith('cover/cover.')); if (coverPath) { imported.coverBlobId = uid('cover'); await saveBlob(imported.coverBlobId, new File([files[coverPath]], coverPath.endsWith('.png') ? 'cover.png' : 'cover.jpg', { type: coverPath.endsWith('.png') ? 'image/png' : 'image/jpeg' })) } else imported.coverBlobId = null
     for (let index = 0; index < (songData.pages || []).length; index += 1) {
       const source = songData.pages[index]; const page = { ...source, id: uid('page') }
       const prefix = 'pages/' + String(index + 1).padStart(3, '0') + '-'
@@ -520,6 +531,8 @@ els.scroll.addEventListener('pointerdown', scheduleChromeHide, { passive: true }
 els.scroll.addEventListener('scroll', scheduleChromeHide, { passive: true })
 els.library.querySelectorAll('[data-library-filter]').forEach((button) => button.addEventListener('click', () => { state.libraryFilter = button.dataset.libraryFilter; renderLibrary() }))
 els.renameSong.addEventListener('click', openRenameSong)
+els.changeCover.addEventListener('click', () => els.coverFile.click())
+els.coverFile.addEventListener('change', (event) => { const file = event.target.files?.[0]; event.target.value = ''; if (file) changeCover(file) })
 els.deleteSong.addEventListener('click', deleteCurrentSong)
 els.exportZip.addEventListener('click', exportZip)
 els.importZip.addEventListener('click', () => els.zipFile.click())
