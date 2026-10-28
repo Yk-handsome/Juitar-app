@@ -453,8 +453,8 @@ async function changeCover(file) {
   const old = song.coverBlobId; song.coverBlobId = uid('cover'); await saveBlob(song.coverBlobId, file); if (old && !isBlobReferencedElsewhere(old, song.id)) await deleteBlob(old); song.updatedAt = Date.now(); saveSongs(); renderLibrary(); setStatus('曲目封面已更新')
 }
 function isBlobReferencedElsewhere(blobId, skipSongId = null) {
-  for (const song of state.songs) if (song.id !== skipSongId && song.coverBlobId === blobId) return true
-  for (const entry of state.trash) if (entry.kind === 'song' && entry.song?.coverBlobId === blobId) return true
+  for (const song of state.songs) { if (song.id !== skipSongId && song.coverBlobId === blobId) return true; if (song.pages?.some((page) => page.blobId === blobId)) return true }
+  for (const entry of state.trash) { if (entry.kind === 'song' && entry.song?.coverBlobId === blobId) return true; if ((entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])).some((page) => page?.blobId === blobId)) return true }
   return false
 }
 async function clearCover() {
