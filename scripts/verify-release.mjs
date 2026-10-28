@@ -48,6 +48,7 @@ const runtimeMarkers = [
   ['空曲目保护', '没有可导入的谱页文件'],
   ['备份缺失页记录', 'missingPages'],
   ['失败页替换逻辑', 'replaceMissingPage'],
+  ['孤儿文件回收', 'cleanupOrphanBlobs'],
 ]
 for (const [label, marker] of runtimeMarkers) {
   if (!appBundle.includes(marker)) {
