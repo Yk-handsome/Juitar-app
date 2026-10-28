@@ -26,6 +26,8 @@ const DEFAULT_TEX = [
 const uid = (prefix) => prefix + '-' + Date.now().toString(36) + '-' + Math.random().toString(16).slice(2)
 const stripExt = (name) => String(name).replace(/\.[^.]+$/, '')
 const oldLibrary = JSON.parse(localStorage.getItem('juitar:library:v2') || '[]')
+const rawTrash = JSON.parse(localStorage.getItem(TRASH_KEY) || '[]')
+const trashCutoff = Date.now() - 30 * 24 * 60 * 60 * 1000
 const defaultSong = () => ({ id: 'song-default', title: DEFAULT_TITLE, note: '', lastPageId: 'page-default', lastScrollTop: 0, createdAt: Date.now(), updatedAt: Date.now(), pages: [{ id: 'page-default', type: 'alphatex', name: '默认六线谱', text: DEFAULT_TEX }] })
 const normalizeSongs = (songs) => songs.map((song) => ({ ...song, author: song.author || '', tuning: song.tuning || 'Standard', capo: Number(song.capo) || 0, defaultBpm: Number(song.defaultBpm) || 90, favorite: Boolean(song.favorite), imageScale: Math.max(1, Math.min(3.5, Number(song.imageScale) || 1)), lastOpenedAt: Number(song.lastOpenedAt) || Number(song.updatedAt) || Date.now(), lastPageId: song.lastPageId || null, lastScrollTop: Number(song.lastScrollTop) || 0, pages: (song.pages || []).map((page) => page.text ? { ...page, text: page.text.replace(/\\n/g, '\n') } : page) }))
 const migrateSongs = () => {
@@ -68,11 +70,20 @@ const state = {
   wakeLock: null,
   keepAwake: false,
   immersive: false,
-  trash: JSON.parse(localStorage.getItem(TRASH_KEY) || '[]').filter((item) => Date.now() - Number(item.deletedAt || 0) < 30 * 24 * 60 * 60 * 1000),
+  trash: rawTrash.filter((item) => Number(item.deletedAt || 0) >= trashCutoff),
   pdfjsPromise: null,
 }
 
 if (!state.currentSongId || !state.songs.some((song) => song.id === state.currentSongId)) state.currentSongId = state.songs[0].id
+
+async function cleanupExpiredTrash() {
+  for (const entry of rawTrash.filter((item) => Number(item.deletedAt || 0) < trashCutoff)) {
+    const pages = entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])
+    for (const page of pages) await deleteBlob(page?.blobId)
+  }
+  localStorage.setItem(TRASH_KEY, JSON.stringify(state.trash))
+}
+cleanupExpiredTrash()
 
 const app = document.querySelector('#app')
 const bootFallback = document.querySelector('#bootFallback')
