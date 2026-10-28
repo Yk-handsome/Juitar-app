@@ -198,6 +198,12 @@ function appendImagePage(page, blob, index) {
   const url = URL.createObjectURL(blob); state.objectUrls.push(url); image.src = url
   stage.append(label, image); els.host.append(stage); enablePinchZoom(stage, image)
 }
+function appendMissingPage(page, index, message = '谱页文件不可用') {
+  const stage = document.createElement('section'); stage.className = 'score-page missing-page'; stage.dataset.pageId = page.id
+  const label = document.createElement('div'); label.className = 'page-label'; label.textContent = (page.type || '谱页').toUpperCase() + ' · ' + (index + 1)
+  stage.innerHTML = '<div class="missing-page-copy"><strong>' + escapeHtml(page.name || '未命名谱页') + '</strong><p>' + escapeHtml(message) + '</p><small>请重新导入这一页，或从备份恢复曲目。</small></div>'
+  stage.prepend(label); els.host.append(stage)
+}
 async function appendPdfPage(page, blob, index) {
   const stage = document.createElement('section'); stage.className = 'score-page pdf-stage'; stage.dataset.pageId = page.id
   const label = document.createElement('div'); label.className = 'page-label'; label.textContent = '第 ' + (index + 1) + ' 页 · PDF'
@@ -258,9 +264,12 @@ async function renderSong(song) {
   for (let index = 0; index < song.pages.length; index += 1) {
     const page = song.pages[index]; const blob = page.blobId ? await readBlob(page.blobId) : null
     if (token !== state.renderToken) return
-    if (page.type === 'image' && blob) appendImagePage(page, blob, index)
-    else if (page.type === 'pdf' && blob) await appendPdfPage(page, blob, index)
-    else if (['gp', 'musicxml', 'alphatex'].includes(page.type)) await appendVectorPage(page, blob, index, token)
+    if (page.type === 'image') { if (blob) appendImagePage(page, blob, index); else appendMissingPage(page, index) }
+    else if (page.type === 'pdf') { if (blob) await appendPdfPage(page, blob, index); else appendMissingPage(page, index) }
+    else if (['gp', 'musicxml', 'alphatex'].includes(page.type)) {
+      if (page.type === 'alphatex' || blob) await appendVectorPage(page, blob, index, token)
+      else appendMissingPage(page, index, '矢量谱文件不可用')
+    }
   }
   if (token === state.renderToken) {
     setKind(state.hasVector ? 'vector' : (song.pages[0]?.type || 'image')); setStatus(song.pages.length + ' 个谱页已打开')
