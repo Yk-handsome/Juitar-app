@@ -51,6 +51,7 @@ const runtimeMarkers = [
   ['孤儿文件回收', 'cleanupOrphanBlobs'],
   ['过期垃圾回收', 'cleanupExpiredTrash'],
   ['备份谱页数量校验', 'pageCount'],
+  ['永久删除垃圾记录', 'purgeTrash'],
 ]
 for (const [label, marker] of runtimeMarkers) {
   if (!appBundle.includes(marker)) {
