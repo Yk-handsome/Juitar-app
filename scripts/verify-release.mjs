@@ -50,6 +50,7 @@ const runtimeMarkers = [
   ['失败页替换逻辑', 'replaceMissingPage'],
   ['孤儿文件回收', 'cleanupOrphanBlobs'],
   ['过期垃圾回收', 'cleanupExpiredTrash'],
+  ['备份谱页数量校验', 'pageCount'],
 ]
 for (const [label, marker] of runtimeMarkers) {
   if (!appBundle.includes(marker)) {
