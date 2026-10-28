@@ -412,7 +412,7 @@ async function hydrateSongCovers(songs) {
 }
 async function hydrateThumbnails(songs, current) {
   const thumbPages = []
-  for (const song of songs) { const page = song.pages.find((entry) => entry.type === 'image' && entry.blobId); if (page) thumbPages.push({ target: els.libraryList.querySelector('[data-song-thumb="' + song.id + '"]'), page }) }
+  for (const song of songs) { if (song.coverBlobId) continue; const page = song.pages.find((entry) => entry.type === 'image' && entry.blobId); if (page) thumbPages.push({ target: els.libraryList.querySelector('[data-song-thumb="' + song.id + '"]'), page }) }
   for (const { target, page } of thumbPages) { if (!target) continue; if (page.thumbnail) { target.style.backgroundImage = 'url("' + page.thumbnail + '")'; target.classList.add('has-image'); continue } const blob = await readBlob(page.blobId); if (!blob) continue; const url = URL.createObjectURL(blob); state.thumbnailUrls.push(url); target.style.backgroundImage = 'url("' + url + '")'; target.classList.add('has-image') }
   for (const page of current.pages.filter((entry) => entry.type === 'image' && entry.blobId || entry.thumbnail)) { const target = els.pageManager.querySelector('[data-page-thumb="' + page.id + '"]'); if (!target) continue; if (page.thumbnail) { target.style.backgroundImage = 'url("' + page.thumbnail + '")'; target.classList.add('has-image'); continue } const blob = await readBlob(page.blobId); if (!blob) continue; const url = URL.createObjectURL(blob); state.thumbnailUrls.push(url); target.style.backgroundImage = 'url("' + url + '")'; target.classList.add('has-image') }
 }
