@@ -28,6 +28,11 @@ if (!html.includes('bootFallback')) {
   console.error('发布验收失败，缺少直接打开 HTML 的加载提示')
   process.exit(1)
 }
+const css = readFileSync(join(root, 'dist/assets', assetNames.find((name) => /^index-.*\.css$/.test(name))), 'utf8')
+if (!css.includes('#bootFallback[hidden]')) {
+  console.error('发布验收失败，启动提示隐藏样式缺失')
+  process.exit(1)
+}
 for (const marker of ['./alphatab/alphaTab.min.js', './fflate/fflate.js', './src/app.js']) {
   if (!html.includes(marker)) {
     console.error('发布验收失败，入口缺少：' + marker)
@@ -55,6 +60,7 @@ const runtimeMarkers = [
   ['横屏滑动翻页', 'handleLandscapeSwipe'],
   ['阅读控件自动隐藏', 'scheduleChromeHide'],
   ['PDF 分段渲染', 'requestIdleCallback'],
+  ['启动提示关闭逻辑', 'hideBootFallback'],
   ['曲目封面替换', 'changeCover'],
   ['清除曲目封面', 'clearCover'],
   ['封面备份恢复', 'coverBlobId'],
