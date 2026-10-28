@@ -177,7 +177,7 @@ npm run verify:all
 - npm run build：Vite 生产构建通过。
 - npm run verify:release：发布资源完整。
 - npm run verify:android -- -Serial emulator-5554：Android smoke 通过。
-- versionCode=20。
+- versionCode=21。
 - versionName=0.2.1。
 
 模拟器已确认：
@@ -207,6 +207,14 @@ npm run verify:all
 - 大 PDF 内存占用：后续加入懒加载。
 - keystore 只保存在本机：发布时需要安全保存。
 - 老数据结构差异：继续通过 normalizeSongs 和 Blob 回退读取。
+
+## 模拟器与真机的职责
+
+模拟器是日常开发和自动回归的固定环境，负责验证 APK 能否安装启动、WebView 资源是否完整、alphaTab/PDF worker 是否可加载、Android 文件入口是否注册、返回键和基础布局是否正常。它适合每次改动后重复执行，结果稳定且可复现。
+
+真机是发布前的兼容性环境，负责验证真实文件管理器和微信分享、content URI 授权、厂商 WebView、屏幕常亮、状态栏沉浸、横屏切换、覆盖升级和实际触控体验。没有在线真机时，只能记录“待真机验证”，不能把模拟器截图当成真机结论。
+
+推荐的闭环顺序是：先运行 `npm run verify:all` 完成自动测试和模拟器 smoke；插入手机并确认 `adb devices -l` 出现目标序列号后，再运行 `npm run verify:android -- -Serial <序列号>` 做真机安装启动；最后按照 DEVELOPMENT.md 的真机清单手工验证文件导入、分享、横屏和常亮，并保存截图与日志。
 
 ## 每轮工作顺序
 
