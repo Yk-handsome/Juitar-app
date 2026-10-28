@@ -77,9 +77,12 @@ const state = {
 if (!state.currentSongId || !state.songs.some((song) => song.id === state.currentSongId)) state.currentSongId = state.songs[0].id
 
 async function cleanupExpiredTrash() {
+  const protectedIds = new Set()
+  for (const song of state.songs) for (const page of song.pages || []) if (page.blobId) protectedIds.add(page.blobId)
+  for (const entry of state.trash) for (const page of entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])) if (page?.blobId) protectedIds.add(page.blobId)
   for (const entry of rawTrash.filter((item) => Number(item.deletedAt || 0) < trashCutoff)) {
     const pages = entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])
-    for (const page of pages) await deleteBlob(page?.blobId)
+    for (const page of pages) if (page?.blobId && !protectedIds.has(page.blobId)) await deleteBlob(page.blobId)
   }
   localStorage.setItem(TRASH_KEY, JSON.stringify(state.trash))
 }
