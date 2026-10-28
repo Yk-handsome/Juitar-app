@@ -386,6 +386,7 @@ async function addFilesToCurrentSong(files) {
 }
 function renderLibrary() {
   const current = currentSong()
+  els.clearCover.hidden = !current.coverBlobId
   const recentSongs = [...state.songs].sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0)).slice(0, 3)
   els.recentStrip.innerHTML = '<div class="recent-strip-head"><strong>最近打开</strong><span>' + recentSongs.length + ' 首</span></div><div class="recent-strip-list">' + recentSongs.map((song) => '<button class="recent-card ' + (song.id === current.id ? 'active' : '') + '" data-recent-song="' + song.id + '"><span class="recent-card-icon">' + (song.favorite ? '★' : '🎼') + '</span><strong>' + escapeHtml(song.title) + '</strong><small>' + song.pages.length + ' 页</small></button>').join('') + '</div>'
   els.recentStrip.querySelectorAll('[data-recent-song]').forEach((button) => button.addEventListener('click', async () => { const song = state.songs.find((item) => item.id === button.dataset.recentSong); if (!song) return; setSong(song); closeLibrary(); await renderSong(song) }))
