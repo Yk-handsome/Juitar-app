@@ -47,6 +47,7 @@ const runtimeMarkers = [
   ['多谱页导入说明', '一次可以选择多张谱页'],
   ['空曲目保护', '没有可导入的谱页文件'],
   ['备份缺失页记录', 'missingPages'],
+  ['失败页替换逻辑', 'replaceMissingPage'],
 ]
 for (const [label, marker] of runtimeMarkers) {
   if (!appBundle.includes(marker)) {
