@@ -237,11 +237,19 @@ async function appendVectorPage(page, blob, index, token) {
   const label = document.createElement('div'); label.className = 'page-label'; label.textContent = page.type.toUpperCase() + ' · ' + (index + 1)
   const host = document.createElement('div'); host.className = 'vector-host'; stage.append(label, host); els.host.append(stage)
   const api = createAlphaTabApi(host, page.type, token); state.api = api; state.hasVector = true
+  const rendered = new Promise((resolve) => {
+    let settled = false
+    const finish = () => { if (settled) return; settled = true; resolve() }
+    api.renderFinished.on(finish)
+    api.error.on(finish)
+    setTimeout(finish, 12000)
+  })
   if (page.type === 'alphatex') {
     const text = page.text || (blob ? await blob.text() : DEFAULT_TEX); api.tex(text)
   } else if (blob) {
     api.load(new Uint8Array(await blob.arrayBuffer()))
   }
+  await rendered
 }
 async function renderSong(song) {
   clearScore(); setTitle(song.title); setStatus('正在打开《' + song.title + '》…')
