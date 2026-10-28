@@ -24,3 +24,4 @@
 @media (min-width:761px){.score-host{padding-inline:clamp(0px,8vw,140px)}.note-drawer{left:50%;width:min(640px,100%);transform:translate(-50%,110%)}.note-drawer.open{transform:translate(-50%,0)}}
 .immersive-mode .topbar{transform:translateY(-110%);opacity:0;pointer-events:none}.immersive-mode .score-main{inset:0}.immersive-mode .score-progress{bottom:14px}.landscape-mode .topbar{height:0;transform:translateY(-110%);opacity:0;pointer-events:none}.landscape-mode .score-main{inset:0}.landscape-mode .score-progress{bottom:8px}.landscape-mode .note-fab{bottom:12px}
 .landscape-mode .landscape-nav{display:flex}.landscape-mode .score-progress{display:none}.landscape-mode .page-strip{display:none}
+\n+.import-file-row.unsupported{color:#8c3b35;background:#fff1ee}
