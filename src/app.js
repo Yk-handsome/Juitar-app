@@ -209,16 +209,21 @@ async function appendPdfPage(page, blob, index) {
   const stage = document.createElement('section'); stage.className = 'score-page pdf-stage'; stage.dataset.pageId = page.id
   const label = document.createElement('div'); label.className = 'page-label'; label.textContent = '第 ' + (index + 1) + ' 页 · PDF'
   stage.append(label); els.host.append(stage)
-  if (!state.pdfjsPromise) state.pdfjsPromise = window.pdfjsReady || new Promise((resolve) => window.addEventListener('pdfjs-ready', () => resolve(window.pdfjsReady), { once: true }))
-  const pdfjs = await state.pdfjsPromise
-  const pdf = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise
-  for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
-    const pdfPage = await pdf.getPage(pageNumber); const base = pdfPage.getViewport({ scale: 1 }); const scale = Math.max(1, (els.scroll.clientWidth - 8) / base.width); const viewport = pdfPage.getViewport({ scale })
-    const canvas = document.createElement('canvas'); canvas.className = 'pdf-canvas'; canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height); canvas.setAttribute('aria-label', page.name + ' 第 ' + pageNumber + ' 页')
-    stage.append(canvas); await pdfPage.render({ canvasContext: canvas.getContext('2d'), viewport }).promise
-    if (pageNumber === 1 && !page.thumbnail) {
-      const thumb = document.createElement('canvas'); const thumbWidth = 220; const thumbHeight = Math.round(canvas.height * (thumbWidth / canvas.width)); thumb.width = thumbWidth; thumb.height = thumbHeight; thumb.getContext('2d').drawImage(canvas, 0, 0, thumbWidth, thumbHeight); page.thumbnail = thumb.toDataURL('image/jpeg', .55); currentSong().updatedAt = Date.now(); saveSongs(); renderLibrary()
+  try {
+    if (!state.pdfjsPromise) state.pdfjsPromise = window.pdfjsReady || new Promise((resolve) => window.addEventListener('pdfjs-ready', () => resolve(window.pdfjsReady), { once: true }))
+    const pdfjs = await state.pdfjsPromise
+    const pdf = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise
+    for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+      const pdfPage = await pdf.getPage(pageNumber); const base = pdfPage.getViewport({ scale: 1 }); const scale = Math.max(1, (els.scroll.clientWidth - 8) / base.width); const viewport = pdfPage.getViewport({ scale })
+      const canvas = document.createElement('canvas'); canvas.className = 'pdf-canvas'; canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height); canvas.setAttribute('aria-label', page.name + ' 第 ' + pageNumber + ' 页')
+      stage.append(canvas); await pdfPage.render({ canvasContext: canvas.getContext('2d'), viewport }).promise
+      if (pageNumber === 1 && !page.thumbnail) {
+        const thumb = document.createElement('canvas'); const thumbWidth = 220; const thumbHeight = Math.round(canvas.height * (thumbWidth / canvas.width)); thumb.width = thumbWidth; thumb.height = thumbHeight; thumb.getContext('2d').drawImage(canvas, 0, 0, thumbWidth, thumbHeight); page.thumbnail = thumb.toDataURL('image/jpeg', .55); currentSong().updatedAt = Date.now(); saveSongs(); renderLibrary()
+      }
     }
+  } catch (error) {
+    stage.remove()
+    throw error
   }
 }
 function createAlphaTabApi(host, kind, token) {
