@@ -433,7 +433,7 @@ async function exportZip() {
   if (!window.fflate?.zipSync) return setStatus('备份组件未加载', true)
   const missingPages = []; const files = { 'song.json': new TextEncoder().encode(JSON.stringify({ ...song, pages: song.pages.map(({ blobId, text, ...page }) => ({ ...page, blobId, text })) }, null, 2)), 'notes.txt': new TextEncoder().encode(song.note || '') }
   for (let index = 0; index < song.pages.length; index += 1) { const page = song.pages[index]; const blob = page.blobId ? await readBlob(page.blobId) : null; if (blob) files['pages/' + String(index + 1).padStart(3, '0') + '-' + page.name.replace(/[\\\\/]/g, '_')] = new Uint8Array(await blob.arrayBuffer()); else if (page.type !== 'alphatex') missingPages.push(page.name || ('第 ' + (index + 1) + ' 页')) }
-  files['manifest.json'] = new TextEncoder().encode(JSON.stringify({ app: 'Juitar', schemaVersion: 1, exportedAt: new Date().toISOString(), missingPages }, null, 2))
+  files['manifest.json'] = new TextEncoder().encode(JSON.stringify({ app: 'Juitar', schemaVersion: 1, exportedAt: new Date().toISOString(), pageCount: song.pages.length, missingPages }, null, 2))
   const zipped = window.fflate.zipSync(files, { level: 6 }); const url = URL.createObjectURL(new Blob([zipped], { type: 'application/zip' })); const link = document.createElement('a'); link.href = url; link.download = song.title + '-备份.zip'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); setStatus('曲目备份已导出' + (missingPages.length ? '，' + missingPages.length + ' 页文件缺失' : ''), missingPages.length > 0)
 }
 async function importZipFile(file) {
@@ -446,6 +446,7 @@ async function importZipFile(file) {
     if (manifest.app !== 'Juitar' || Number(manifest.schemaVersion) > 1) throw new Error('备份版本不兼容')
     const songData = JSON.parse(decoder.decode(files['song.json']))
     if (!songData.title || !Array.isArray(songData.pages)) throw new Error('备份曲目结构无效')
+    if (manifest.pageCount != null && Number(manifest.pageCount) !== songData.pages.length) throw new Error('备份谱页数量不一致，文件可能已损坏')
     const baseTitle = songData.title + '（恢复）'; let restoredTitle = baseTitle; let suffix = 2
     while (state.songs.some((song) => song.title === restoredTitle)) restoredTitle = baseTitle + ' ' + suffix++
     const imported = { ...songData, id: uid('song'), title: restoredTitle, lastPageId: null, lastScrollTop: 0, lastOpenedAt: Date.now(), updatedAt: Date.now(), pages: [] }
