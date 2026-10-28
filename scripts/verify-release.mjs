@@ -39,6 +39,8 @@ const runtimeMarkers = [
   ['真实谱面完成事件', 'renderFinished'],
   ['备份恢复', 'exportZip'],
   ['异常谱页提示', 'missing-page'],
+  ['导入格式说明', '支持图片、PDF、GP3/4/5、GPX、MusicXML 和 AlphaTex'],
+  ['多谱页导入说明', '一次可以选择多张谱页'],
 ]
 for (const [label, marker] of runtimeMarkers) {
   if (!appBundle.includes(marker)) {
