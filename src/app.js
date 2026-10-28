@@ -297,7 +297,7 @@ async function appendVectorPage(page, blob, index, token) {
 async function renderSong(song) {
   clearScore(); setTitle(song.title); setStatus('正在打开《' + song.title + '》…')
   const token = ++state.renderToken
-  if (!song.pages.length) { setKind('image'); els.host.innerHTML = '<div class="empty-score"><strong>还没有谱页</strong><p>点击顶部“＋ 添加谱页”，一次选择多张图片。</p></div>'; return }
+  if (!song.pages.length) { setKind('image'); els.host.innerHTML = '<div class="empty-score"><strong>还没有谱页</strong><p>点击顶部“＋ 添加谱页”，一次选择多张图片。</p></div>'; return 0 }
   let failedPages = 0
   for (let index = 0; index < song.pages.length; index += 1) {
     const page = song.pages[index]; const blob = page.blobId ? await readBlob(page.blobId) : null
@@ -315,8 +315,9 @@ async function renderSong(song) {
   }
   if (token === state.renderToken) {
     setKind(state.hasVector ? 'vector' : (song.pages[0]?.type || 'image')); setStatus(song.pages.length + ' 个谱页已打开' + (failedPages ? '，' + failedPages + ' 页需要重新导入' : ''), failedPages > 0)
-    requestAnimationFrame(() => { els.scroll.scrollTop = Number(song.lastScrollTop) || 0; renderPageStrip(song); updateProgress() })
+    requestAnimationFrame(() => { els.scroll.scrollTop = Number(song.lastScrollTop) || 0; renderPageStrip(song); updateProgress() }); return failedPages
   }
+  return failedPages
 }
 async function renderPageStrip(song) {
   if (song.pages.length <= 1) { els.pageStrip.hidden = true; return }
@@ -341,7 +342,7 @@ async function replaceMissingPage(file) {
   if (!page || !type) { state.reimportPageId = null; return setStatus('替换失败，请选择支持的谱页格式', true) }
   const hash = await fileHash(file); if (song.pages.some((item) => item.id !== page.id && item.hash === hash)) { state.reimportPageId = null; return setStatus('这个文件已经存在于当前曲目中', true) }
   const oldBlobId = page.blobId; page.type = type; page.name = file.name; page.hash = hash; page.blobId = uid('blob'); delete page.thumbnail; if (type === 'alphatex') page.text = await file.text(); else delete page.text
-  await saveBlob(page.blobId, file); await deleteBlob(oldBlobId); song.updatedAt = Date.now(); saveSongs(); state.reimportPageId = null; closeImportPreview(); renderLibrary(); await renderSong(song); setStatus('谱页已替换')
+  await saveBlob(page.blobId, file); await deleteBlob(oldBlobId); song.updatedAt = Date.now(); saveSongs(); state.reimportPageId = null; closeImportPreview(); renderLibrary(); const failed = await renderSong(song); setStatus('谱页已替换' + (failed ? '，仍有 ' + failed + ' 页需要重新导入' : ''), failed > 0)
 }
 async function createSongFromPendingFiles() {
   const files = state.pendingFiles.slice(); if (!files.length) return
@@ -361,8 +362,9 @@ async function addFilesToCurrentSong(files) {
     await saveBlob(page.blobId, file); accepted.push(page)
   }
   if (!accepted.length) return setStatus(duplicates ? '这些谱页已经存在，未重复添加' : '没有识别到支持的谱页格式', true)
-  song.pages.push(...accepted); song.updatedAt = Date.now(); saveSongs(); renderLibrary(); await renderSong(song)
+  song.pages.push(...accepted); song.updatedAt = Date.now(); saveSongs(); renderLibrary(); const failedPages = await renderSong(song)
   const skipped = []; if (duplicates) skipped.push('重复 ' + duplicates + ' 个'); if (unsupported) skipped.push('不支持格式 ' + unsupported + ' 个')
+  if (failedPages) skipped.push('渲染失败 ' + failedPages + ' 页')
   setStatus(accepted.length + ' 个谱页已添加到《' + song.title + '》' + (skipped.length ? '，跳过 ' + skipped.join('、') : ''), skipped.length > 0)
 }
 function renderLibrary() {
