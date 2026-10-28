@@ -61,6 +61,7 @@ const runtimeMarkers = [
   ['阅读控件自动隐藏', 'scheduleChromeHide'],
   ['PDF 分段渲染', 'requestIdleCallback'],
   ['启动提示关闭逻辑', 'hideBootFallback'],
+  ['图片谱懒加载', 'image.loading = \'lazy\''],
   ['曲目封面替换', 'changeCover'],
   ['清除曲目封面', 'clearCover'],
   ['封面备份恢复', 'coverBlobId'],
