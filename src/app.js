@@ -409,15 +409,23 @@ function deleteCurrentSong() {
 }
 function renderTrash() {
   if (!state.trash.length) { els.trashPanel.innerHTML = '<div class="trash-empty">最近删除为空</div>'; return }
-  els.trashPanel.innerHTML = '<div class="trash-head"><strong>最近删除</strong><button id="closeTrash">收起</button></div>' + state.trash.map((item) => '<div class="trash-item"><span>' + (item.kind === 'page' ? '谱页' : '曲目') + '</span><strong>' + escapeHtml(item.page?.name || item.song?.title || '未命名') + '</strong><button data-restore="' + item.id + '">恢复</button></div>').join('')
+  els.trashPanel.innerHTML = '<div class="trash-head"><strong>最近删除</strong><button id="closeTrash">收起</button></div>' + state.trash.map((item) => '<div class="trash-item"><span>' + (item.kind === 'page' ? '谱页' : '曲目') + '</span><strong>' + escapeHtml(item.page?.name || item.song?.title || '未命名') + '</strong><button data-restore="' + item.id + '">恢复</button><button data-purge="' + item.id + '">永久删除</button></div>').join('')
   els.trashPanel.querySelector('#closeTrash')?.addEventListener('click', () => { els.trashPanel.hidden = true })
   els.trashPanel.querySelectorAll('[data-restore]').forEach((button) => button.addEventListener('click', () => restoreTrash(button.dataset.restore)))
+  els.trashPanel.querySelectorAll('[data-purge]').forEach((button) => button.addEventListener('click', () => purgeTrash(button.dataset.purge)))
 }
 function restoreTrash(id) {
   const item = state.trash.find((entry) => entry.id === id); if (!item) return
   if (item.kind === 'page') { const song = state.songs.find((entry) => entry.id === item.songId); if (song) song.pages.splice(Math.min(item.index, song.pages.length), 0, item.page) }
   if (item.kind === 'song' && item.song) state.songs.unshift(item.song)
   state.trash = state.trash.filter((entry) => entry.id !== id); saveSongs(); renderLibrary(); renderTrash(); renderSong(currentSong()); setStatus('已恢复')
+}
+async function purgeTrash(id) {
+  const item = state.trash.find((entry) => entry.id === id); if (!item || !window.confirm('永久删除后无法恢复，确定继续吗？')) return
+  const protectedIds = new Set(); for (const song of state.songs) for (const page of song.pages || []) if (page.blobId) protectedIds.add(page.blobId); for (const entry of state.trash) if (entry.id !== id) for (const page of entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])) if (page?.blobId) protectedIds.add(page.blobId)
+  const pages = item.kind === 'page' ? [item.page] : (item.song?.pages || [])
+  for (const page of pages) if (page?.blobId && !protectedIds.has(page.blobId)) await deleteBlob(page.blobId)
+  state.trash = state.trash.filter((entry) => entry.id !== id); saveSongs(); renderTrash(); setStatus('已永久删除并释放文件空间')
 }
 function openRenameSong() { const song = currentSong(); state.songModalMode = 'rename'; els.songModalTitle.textContent = '重命名曲目'; els.songModalHint.textContent = '只修改曲目名称，谱页和笔记会保留。'; els.newSongName.value = song.title; els.newSongModal.hidden = false; requestAnimationFrame(() => { els.newSongName.focus(); els.newSongName.select() }) }
 function openRenamePage(pageId) { const page = currentSong().pages.find((item) => item.id === pageId); if (!page) return; state.songModalMode = 'rename-page'; state.renamePageId = pageId; els.songModalTitle.textContent = '重命名谱页'; els.songModalHint.textContent = '给这张谱页起一个容易记住的名字。'; els.newSongName.value = page.name || ''; els.newSongModal.hidden = false; requestAnimationFrame(() => { els.newSongName.focus(); els.newSongName.select() }) }
