@@ -464,7 +464,7 @@ async function exportZip() {
   const missingPages = []; const files = { 'song.json': new TextEncoder().encode(JSON.stringify({ ...song, pages: song.pages.map(({ blobId, text, ...page }) => ({ ...page, blobId, text })) }, null, 2)), 'notes.txt': new TextEncoder().encode(song.note || '') }
   const cover = song.coverBlobId ? await readBlob(song.coverBlobId) : null; if (cover) files['cover/cover' + (cover.type === 'image/png' ? '.png' : '.jpg')] = new Uint8Array(await cover.arrayBuffer())
   for (let index = 0; index < song.pages.length; index += 1) { const page = song.pages[index]; const blob = page.blobId ? await readBlob(page.blobId) : null; if (blob) files['pages/' + String(index + 1).padStart(3, '0') + '-' + page.name.replace(/[\\\\/]/g, '_')] = new Uint8Array(await blob.arrayBuffer()); else if (page.type !== 'alphatex') missingPages.push(page.name || ('第 ' + (index + 1) + ' 页')) }
-  files['manifest.json'] = new TextEncoder().encode(JSON.stringify({ app: 'Juitar', schemaVersion: 1, exportedAt: new Date().toISOString(), pageCount: song.pages.length, missingPages }, null, 2))
+  files['manifest.json'] = new TextEncoder().encode(JSON.stringify({ app: 'Juitar', schemaVersion: 1, exportedAt: new Date().toISOString(), pageCount: song.pages.length, missingPages, coverMissing: Boolean(song.coverBlobId && !cover) }, null, 2))
   const zipped = window.fflate.zipSync(files, { level: 6 }); const url = URL.createObjectURL(new Blob([zipped], { type: 'application/zip' })); const link = document.createElement('a'); link.href = url; link.download = song.title + '-备份.zip'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); setStatus('曲目备份已导出' + (missingPages.length ? '，' + missingPages.length + ' 页文件缺失' : ''), missingPages.length > 0)
 }
 async function importZipFile(file) {
@@ -489,7 +489,7 @@ async function importZipFile(file) {
       if (path) { page.blobId = uid('blob'); const mime = page.type === 'image' ? 'image/' + (page.name.toLowerCase().endsWith('.png') ? 'png' : 'jpeg') : page.type === 'pdf' ? 'application/pdf' : 'application/octet-stream'; await saveBlob(page.blobId, new File([files[path]], page.name, { type: mime })) } else if (page.type !== 'alphatex') page.blobId = null
       imported.pages.push(page)
     }
-    state.songs = [imported, ...state.songs]; state.currentSongId = imported.id; saveSongs(); renderLibrary(); closeLibrary(); await renderSong(imported); const missing = Array.isArray(manifest.missingPages) ? manifest.missingPages.length : imported.pages.filter((page) => page.type !== 'alphatex' && !page.blobId).length; setStatus('备份已恢复为《' + imported.title + '》' + (missing ? '，' + missing + ' 页文件缺失' : ''), missing > 0)
+    state.songs = [imported, ...state.songs]; state.currentSongId = imported.id; saveSongs(); renderLibrary(); closeLibrary(); await renderSong(imported); const missing = Array.isArray(manifest.missingPages) ? manifest.missingPages.length : imported.pages.filter((page) => page.type !== 'alphatex' && !page.blobId).length; const coverMissing = Boolean(manifest.coverMissing && !imported.coverBlobId); const warnings = []; if (missing) warnings.push(missing + ' 页文件缺失'); if (coverMissing) warnings.push('封面文件缺失'); setStatus('备份已恢复为《' + imported.title + '》' + (warnings.length ? '，' + warnings.join('、') : ''), warnings.length > 0)
   } catch (error) { setStatus('备份恢复失败：' + error.message, true) }
 }
 function openLibrary() { closeNotes(); renderLibrary(); els.library.classList.add('open'); els.library.setAttribute('aria-hidden', 'false'); els.scrim.hidden = false }
