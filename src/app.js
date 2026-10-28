@@ -450,11 +450,16 @@ function scheduleChromeHide() { clearTimeout(state.chromeTimer); document.docume
 function setImmersive(enabled) { state.immersive = enabled; document.documentElement.classList.toggle('immersive-mode', enabled); els.immersive.textContent = enabled ? '退出沉浸模式' : '沉浸模式'; scheduleChromeHide() }
 async function changeCover(file) {
   const song = currentSong(); const isImage = file && (file.type?.startsWith('image/') || /\.(jpe?g|png)$/i.test(file.name || '')); if (!song || !isImage) return setStatus('请选择 JPG 或 PNG 图片', true)
-  const old = song.coverBlobId; song.coverBlobId = uid('cover'); await saveBlob(song.coverBlobId, file); if (old) await deleteBlob(old); song.updatedAt = Date.now(); saveSongs(); renderLibrary(); setStatus('曲目封面已更新')
+  const old = song.coverBlobId; song.coverBlobId = uid('cover'); await saveBlob(song.coverBlobId, file); if (old && !isBlobReferencedElsewhere(old, song.id)) await deleteBlob(old); song.updatedAt = Date.now(); saveSongs(); renderLibrary(); setStatus('曲目封面已更新')
+}
+function isBlobReferencedElsewhere(blobId, skipSongId = null) {
+  for (const song of state.songs) if (song.id !== skipSongId && song.coverBlobId === blobId) return true
+  for (const entry of state.trash) if (entry.kind === 'song' && entry.song?.coverBlobId === blobId) return true
+  return false
 }
 async function clearCover() {
   const song = currentSong(); if (!song?.coverBlobId || !window.confirm('清除当前曲目封面？')) return
-  const old = song.coverBlobId; song.coverBlobId = null; await deleteBlob(old); song.updatedAt = Date.now(); saveSongs(); renderLibrary(); setStatus('已恢复默认曲目封面')
+  const old = song.coverBlobId; song.coverBlobId = null; if (!isBlobReferencedElsewhere(old, song.id)) await deleteBlob(old); song.updatedAt = Date.now(); saveSongs(); renderLibrary(); setStatus('已恢复默认曲目封面')
 }
 async function toggleWakeLock() {
   if (state.wakeLock || state.keepAwake) { if (state.wakeLock) await state.wakeLock.release(); state.wakeLock = null; state.keepAwake = false; window.JuitarAndroid?.setKeepScreenOn(false); els.wakeLock.textContent = '保持屏幕常亮'; setStatus('已关闭屏幕常亮'); return }
