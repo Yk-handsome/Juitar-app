@@ -73,6 +73,7 @@ const state = {
   trash: rawTrash.filter((item) => Number(item.deletedAt || 0) >= trashCutoff),
   pdfjsPromise: null,
   swipeStart: null,
+  chromeTimer: 0,
 }
 
 if (!state.currentSongId || !state.songs.some((song) => song.id === state.currentSongId)) state.currentSongId = state.songs[0].id
@@ -436,7 +437,8 @@ async function purgeTrash(id) {
 }
 function openRenameSong() { const song = currentSong(); state.songModalMode = 'rename'; els.songModalTitle.textContent = '重命名曲目'; els.songModalHint.textContent = '只修改曲目名称，谱页和笔记会保留。'; els.newSongName.value = song.title; els.newSongModal.hidden = false; requestAnimationFrame(() => { els.newSongName.focus(); els.newSongName.select() }) }
 function openRenamePage(pageId) { const page = currentSong().pages.find((item) => item.id === pageId); if (!page) return; state.songModalMode = 'rename-page'; state.renamePageId = pageId; els.songModalTitle.textContent = '重命名谱页'; els.songModalHint.textContent = '给这张谱页起一个容易记住的名字。'; els.newSongName.value = page.name || ''; els.newSongModal.hidden = false; requestAnimationFrame(() => { els.newSongName.focus(); els.newSongName.select() }) }
-function setImmersive(enabled) { state.immersive = enabled; document.documentElement.classList.toggle('immersive-mode', enabled); els.immersive.textContent = enabled ? '退出沉浸模式' : '沉浸模式' }
+function scheduleChromeHide() { clearTimeout(state.chromeTimer); document.documentElement.classList.remove('auto-hide-controls'); if (!state.immersive && !document.documentElement.classList.contains('landscape-mode')) return; state.chromeTimer = setTimeout(() => document.documentElement.classList.add('auto-hide-controls'), 3200) }
+function setImmersive(enabled) { state.immersive = enabled; document.documentElement.classList.toggle('immersive-mode', enabled); els.immersive.textContent = enabled ? '退出沉浸模式' : '沉浸模式'; scheduleChromeHide() }
 async function toggleWakeLock() {
   if (state.wakeLock || state.keepAwake) { if (state.wakeLock) await state.wakeLock.release(); state.wakeLock = null; state.keepAwake = false; window.JuitarAndroid?.setKeepScreenOn(false); els.wakeLock.textContent = '保持屏幕常亮'; setStatus('已关闭屏幕常亮'); return }
   if (window.JuitarAndroid?.setKeepScreenOn) { window.JuitarAndroid.setKeepScreenOn(true); state.keepAwake = true; els.wakeLock.textContent = '关闭屏幕常亮'; setStatus('屏幕将保持常亮'); return }
@@ -510,6 +512,8 @@ document.querySelector('#newSongButton').addEventListener('click', openNewSong)
 els.librarySearch.addEventListener('input', () => { state.libraryQuery = els.librarySearch.value; renderLibrary() })
 els.scroll.addEventListener('touchstart', (event) => { if (document.documentElement.classList.contains('landscape-mode') && event.touches?.[0]) state.swipeStart = { x: event.touches[0].clientX, y: event.touches[0].clientY } }, { passive: true })
 els.scroll.addEventListener('touchend', handleLandscapeSwipe, { passive: true })
+els.scroll.addEventListener('pointerdown', scheduleChromeHide, { passive: true })
+els.scroll.addEventListener('scroll', scheduleChromeHide, { passive: true })
 els.library.querySelectorAll('[data-library-filter]').forEach((button) => button.addEventListener('click', () => { state.libraryFilter = button.dataset.libraryFilter; renderLibrary() }))
 els.renameSong.addEventListener('click', openRenameSong)
 els.deleteSong.addEventListener('click', deleteCurrentSong)
@@ -541,7 +545,7 @@ let noteStartY = 0
 els.noteDrawer.addEventListener('touchstart', (event) => { noteStartY = event.touches[0]?.clientY || 0 }, { passive: true })
 els.noteDrawer.addEventListener('touchend', (event) => { const endY = event.changedTouches[0]?.clientY || noteStartY; if (endY - noteStartY > 60) closeNotes() }, { passive: true })
 document.addEventListener('visibilitychange', async () => { if (document.visibilityState === 'visible' && state.keepAwake) { if (window.JuitarAndroid?.setKeepScreenOn) window.JuitarAndroid.setKeepScreenOn(true); else if (!state.wakeLock) { try { state.wakeLock = await navigator.wakeLock.request('screen') } catch {} } } })
-const syncOrientation = () => document.documentElement.classList.toggle('landscape-mode', window.innerWidth > window.innerHeight && window.innerHeight < 620)
+const syncOrientation = () => { document.documentElement.classList.toggle('landscape-mode', window.innerWidth > window.innerHeight && window.innerHeight < 620); scheduleChromeHide() }
 window.addEventListener('resize', syncOrientation)
 syncOrientation()
 
