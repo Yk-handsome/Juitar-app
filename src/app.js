@@ -104,6 +104,7 @@ cleanupExpiredTrash().then(cleanupOrphanBlobs)
 
 const app = document.querySelector('#app')
 const bootFallback = document.querySelector('#bootFallback')
+function hideBootFallback() { if (bootFallback) { bootFallback.hidden = true; bootFallback.style.display = 'none' } }
 app.innerHTML = '\
   <header class="topbar">\
     <button class="icon-button" id="libraryButton" aria-label="打开谱夹">📁 <span>谱夹</span></button>\
@@ -278,7 +279,7 @@ function createAlphaTabApi(host, kind, token) {
     display: { scale: isMobile ? 0.86 : 1.05, staveProfile: kind === 'musicxml' ? 'default' : 'tab', layoutMode: 'page' },
     player: { enablePlayer: true, soundFont: assetUrl('soundfont/sonivox.sf2') },
   })
-  api.renderFinished.on(() => { if (token !== state.renderToken) return; state.hasVector = true; state.ready = true; els.player.hidden = false; setStatus('真实谱面已渲染 · ' + currentSong().pages.length + ' 个谱页') })
+  api.renderFinished.on(() => { if (token !== state.renderToken) return; state.hasVector = true; state.ready = true; els.player.hidden = false; hideBootFallback(); setStatus('真实谱面已渲染 · ' + currentSong().pages.length + ' 个谱页') })
   api.error.on((error) => { if (token === state.renderToken) setStatus('谱面错误：' + (error.message || error), true) })
   api.playerStateChanged.on((event) => { if (token !== state.renderToken) return; state.playing = event.state === alphaTab.synth.PlayerState.Playing; els.play.classList.toggle('playing', state.playing); els.play.querySelector('span').textContent = state.playing ? 'Ⅱ' : '▶' })
   api.playerPositionChanged.on((event) => {
@@ -579,7 +580,8 @@ syncOrientation()
 saveSongs()
 renderLibrary()
 setSong(currentSong())
-renderSong(currentSong()).then(() => { if (bootFallback) bootFallback.hidden = true }).catch(() => {})
+renderSong(currentSong()).then(hideBootFallback).catch(() => {})
+setTimeout(() => { if (bootFallback && document.querySelector('.score-page')) hideBootFallback() }, 15000)
 
 function openIncomingAndroidFile() {
   if (!window.JuitarAndroid || !window.JuitarAndroid.incomingCount || window.JuitarAndroid.incomingCount() < 1) return
