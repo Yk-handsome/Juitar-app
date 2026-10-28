@@ -60,6 +60,7 @@ const state = {
   pinch: { active: false, distance: 0, scale: 1 },
   scrollSaveTimer: 0,
   pendingFiles: [],
+  reimportPageId: null,
   libraryQuery: '',
   libraryFilter: 'all',
   songModalMode: 'create',
@@ -203,7 +204,7 @@ function appendMissingPage(page, index, message = '谱页文件不可用') {
   const stage = document.createElement('section'); stage.className = 'score-page missing-page'; stage.dataset.pageId = page.id
   const label = document.createElement('div'); label.className = 'page-label'; label.textContent = (page.type || '谱页').toUpperCase() + ' · ' + (index + 1)
   stage.innerHTML = '<div class="missing-page-copy"><strong>' + escapeHtml(page.name || '未命名谱页') + '</strong><p>' + escapeHtml(message) + '</p><small>请重新导入这一页，或从备份恢复曲目。</small><button class="missing-reimport" type="button">重新导入谱页</button></div>'
-  stage.querySelector('.missing-reimport').addEventListener('click', () => { els.file.click(); setStatus('请选择要加入《' + currentSong().title + '》的谱页文件') })
+  stage.querySelector('.missing-reimport').addEventListener('click', () => { state.reimportPageId = page.id; els.file.click(); setStatus('请选择替换《' + (page.name || '此谱页') + '》的文件') })
   stage.prepend(label); els.host.append(stage)
 }
 async function appendPdfPage(page, blob, index) {
@@ -308,6 +309,13 @@ function openImportPreview(files) {
   els.importModal.hidden = false
 }
 function closeImportPreview() { els.importModal.hidden = true; state.pendingFiles = [] }
+async function replaceMissingPage(file) {
+  const song = currentSong(); const page = song.pages.find((item) => item.id === state.reimportPageId); const type = fileKind(file)
+  if (!page || !type) { state.reimportPageId = null; return setStatus('替换失败，请选择支持的谱页格式', true) }
+  const hash = await fileHash(file); if (song.pages.some((item) => item.id !== page.id && item.hash === hash)) { state.reimportPageId = null; return setStatus('这个文件已经存在于当前曲目中', true) }
+  page.type = type; page.name = file.name; page.hash = hash; page.blobId = uid('blob'); if (type === 'alphatex') page.text = await file.text(); else delete page.text
+  await saveBlob(page.blobId, file); song.updatedAt = Date.now(); saveSongs(); state.reimportPageId = null; closeImportPreview(); renderLibrary(); await renderSong(song); setStatus('谱页已替换')
+}
 async function createSongFromPendingFiles() {
   const files = state.pendingFiles.slice(); if (!files.length) return
   if (!files.some((file) => fileKind(file))) { closeImportPreview(); return setStatus('没有可导入的谱页文件，请选择图片、PDF、GP、MusicXML 或 AlphaTex', true) }
@@ -446,8 +454,8 @@ function saveNote() { const song = currentSong(); song.note = els.noteEditor.val
 function restoreLastPosition() { const song = currentSong(); const target = song.lastPageId && els.host.querySelector('[data-page-id="' + song.lastPageId + '"]'); if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' }); else els.scroll.scrollTo({ top: song.lastScrollTop || 0, behavior: 'smooth' }); closeNotes() }
 function setBpm(value) { state.bpm = Math.max(40, Math.min(220, value)); const song = currentSong(); song.defaultBpm = state.bpm; song.updatedAt = Date.now(); els.bpm.textContent = state.bpm + ' BPM'; saveSongs(); if (state.api) state.api.playbackSpeed = state.bpm / 90 }
 
-document.querySelector('#importButton').addEventListener('click', () => els.file.click())
-els.file.addEventListener('change', (event) => { const files = Array.from(event.target.files || []); event.target.value = ''; if (files.length) openImportPreview(files) })
+document.querySelector('#importButton').addEventListener('click', () => { state.reimportPageId = null; els.file.click() })
+els.file.addEventListener('change', async (event) => { const files = Array.from(event.target.files || []); event.target.value = ''; if (!files.length) return; if (state.reimportPageId) return replaceMissingPage(files[0]); openImportPreview(files) })
 document.querySelector('#libraryButton').addEventListener('click', openLibrary)
 document.querySelector('#closeLibrary').addEventListener('click', closeLibrary)
 document.querySelector('#newSongButton').addEventListener('click', openNewSong)
