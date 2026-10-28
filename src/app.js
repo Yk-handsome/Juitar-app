@@ -307,9 +307,9 @@ async function createSongFromPendingFiles() {
   state.songs = [song, ...state.songs]; state.currentSongId = song.id; saveSongs(); closeImportPreview(); renderLibrary(); await addFilesToCurrentSong(files)
 }
 async function addFilesToCurrentSong(files) {
-  const song = currentSong(); const accepted = []; let duplicates = 0
+  const song = currentSong(); const accepted = []; let duplicates = 0; let unsupported = 0
   for (const file of files) {
-    const type = fileKind(file); if (!type) continue
+    const type = fileKind(file); if (!type) { unsupported += 1; continue }
     const hash = await fileHash(file)
     if (song.pages.some((page) => page.hash && page.hash === hash)) { duplicates += 1; continue }
     const page = { id: uid('page'), type, name: file.name, hash, blobId: uid('blob') }
@@ -317,7 +317,9 @@ async function addFilesToCurrentSong(files) {
     await saveBlob(page.blobId, file); accepted.push(page)
   }
   if (!accepted.length) return setStatus(duplicates ? '这些谱页已经存在，未重复添加' : '没有识别到支持的谱页格式', true)
-  song.pages.push(...accepted); song.updatedAt = Date.now(); saveSongs(); renderLibrary(); await renderSong(song); setStatus(accepted.length + ' 个谱页已添加到《' + song.title + '》' + (duplicates ? '，跳过 ' + duplicates + ' 个重复文件' : ''))
+  song.pages.push(...accepted); song.updatedAt = Date.now(); saveSongs(); renderLibrary(); await renderSong(song)
+  const skipped = []; if (duplicates) skipped.push('重复 ' + duplicates + ' 个'); if (unsupported) skipped.push('不支持格式 ' + unsupported + ' 个')
+  setStatus(accepted.length + ' 个谱页已添加到《' + song.title + '》' + (skipped.length ? '，跳过 ' + skipped.join('、') : ''), skipped.length > 0)
 }
 function renderLibrary() {
   const current = currentSong()
