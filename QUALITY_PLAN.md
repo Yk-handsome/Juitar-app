@@ -166,6 +166,7 @@ npm run verify:all
 - 工作区干净。
 - Git 已提交并推送。
 - APK 必须由当前工作树重新构建后再安装验证。
+- `npm run verify:release` 必须确认移动端导入入口、曲库抽屉、笔记抽屉和真实 `renderFinished` 运行时标记存在。
 
 ## v0.2.1 实际验收记录
 

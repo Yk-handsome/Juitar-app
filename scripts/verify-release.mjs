@@ -16,6 +16,7 @@ const required = [
 const missing = required.filter((path) => !existsSync(join(root, path)))
 const assetNames = readdirSync(join(root, 'dist/assets'))
 if (!assetNames.some((name) => /^pdf\.worker\.min-.*\.mjs$/.test(name))) missing.push('dist/assets/pdf.worker.min-*.mjs')
+if (!assetNames.some((name) => /^index-.*\.css$/.test(name))) missing.push('dist/assets/index-*.css')
 if (missing.length) {
   console.error('发布验收失败，缺少文件：')
   missing.forEach((path) => console.error(' - ' + path))
@@ -30,6 +31,22 @@ for (const marker of ['./alphatab/alphaTab.min.js', './fflate/fflate.js', './src
   }
 }
 
+const appBundle = readFileSync(join(root, 'dist/src/app.js'), 'utf8')
+const runtimeMarkers = [
+  ['文件导入入口', 'accept=".jpg,.jpeg,.png,.pdf,.gp3,.gp4,.gp5,.gpx,.xml,.musicxml,.atex'],
+  ['曲库抽屉', 'library-drawer'],
+  ['笔记抽屉', 'note-drawer'],
+  ['真实谱面完成事件', 'renderFinished'],
+  ['备份恢复', 'exportZip'],
+]
+for (const [label, marker] of runtimeMarkers) {
+  if (!appBundle.includes(marker)) {
+    console.error('发布验收失败，运行时代码缺少：' + label)
+    process.exit(1)
+  }
+}
+
 console.log('Juitar v' + version + ' release assets verified')
 required.forEach((path) => console.log('✓ ' + path))
+console.log('✓ fixed mobile workspace markers')
 
