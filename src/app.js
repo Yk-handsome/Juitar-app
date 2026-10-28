@@ -313,7 +313,7 @@ async function replaceMissingPage(file) {
   const song = currentSong(); const page = song.pages.find((item) => item.id === state.reimportPageId); const type = fileKind(file)
   if (!page || !type) { state.reimportPageId = null; return setStatus('替换失败，请选择支持的谱页格式', true) }
   const hash = await fileHash(file); if (song.pages.some((item) => item.id !== page.id && item.hash === hash)) { state.reimportPageId = null; return setStatus('这个文件已经存在于当前曲目中', true) }
-  page.type = type; page.name = file.name; page.hash = hash; page.blobId = uid('blob'); if (type === 'alphatex') page.text = await file.text(); else delete page.text
+  page.type = type; page.name = file.name; page.hash = hash; page.blobId = uid('blob'); delete page.thumbnail; if (type === 'alphatex') page.text = await file.text(); else delete page.text
   await saveBlob(page.blobId, file); song.updatedAt = Date.now(); saveSongs(); state.reimportPageId = null; closeImportPreview(); renderLibrary(); await renderSong(song); setStatus('谱页已替换')
 }
 async function createSongFromPendingFiles() {
