@@ -38,6 +38,7 @@ const runtimeMarkers = [
   ['笔记抽屉', 'note-drawer'],
   ['真实谱面完成事件', 'renderFinished'],
   ['备份恢复', 'exportZip'],
+  ['异常谱页提示', 'missing-page'],
 ]
 for (const [label, marker] of runtimeMarkers) {
   if (!appBundle.includes(marker)) {
@@ -45,8 +46,20 @@ for (const [label, marker] of runtimeMarkers) {
     process.exit(1)
   }
 }
+const forbiddenMarkers = [
+  ['旧练习工作台标题', 'PRACTICE DESK'],
+  ['旧打卡统计', '练习时长'],
+  ['旧假小节矩阵', 'data-measure-index'],
+]
+for (const [label, marker] of forbiddenMarkers) {
+  if (appBundle.includes(marker)) {
+    console.error('发布验收失败，运行时代码包含已删除内容：' + label)
+    process.exit(1)
+  }
+}
 
 console.log('Juitar v' + version + ' release assets verified')
 required.forEach((path) => console.log('✓ ' + path))
 console.log('✓ fixed mobile workspace markers')
+console.log('✓ legacy fake UI markers absent')
 
