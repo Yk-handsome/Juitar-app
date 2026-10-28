@@ -128,6 +128,11 @@ async function saveBlob(id, file) {
   const db = await openDb(); if (!db) return
   await new Promise((resolve) => { const tx = db.transaction('files', 'readwrite'); tx.objectStore('files').put(file, id); tx.oncomplete = resolve; tx.onerror = resolve })
 }
+async function deleteBlob(id) {
+  if (!id) return
+  const db = await openDb(); if (!db) return
+  await new Promise((resolve) => { const tx = db.transaction('files', 'readwrite'); tx.objectStore('files').delete(id); tx.oncomplete = resolve; tx.onerror = resolve })
+}
 async function fileHash(file) {
   if (!crypto?.subtle) return file.name + ':' + file.size
   const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
@@ -313,8 +318,8 @@ async function replaceMissingPage(file) {
   const song = currentSong(); const page = song.pages.find((item) => item.id === state.reimportPageId); const type = fileKind(file)
   if (!page || !type) { state.reimportPageId = null; return setStatus('替换失败，请选择支持的谱页格式', true) }
   const hash = await fileHash(file); if (song.pages.some((item) => item.id !== page.id && item.hash === hash)) { state.reimportPageId = null; return setStatus('这个文件已经存在于当前曲目中', true) }
-  page.type = type; page.name = file.name; page.hash = hash; page.blobId = uid('blob'); delete page.thumbnail; if (type === 'alphatex') page.text = await file.text(); else delete page.text
-  await saveBlob(page.blobId, file); song.updatedAt = Date.now(); saveSongs(); state.reimportPageId = null; closeImportPreview(); renderLibrary(); await renderSong(song); setStatus('谱页已替换')
+  const oldBlobId = page.blobId; page.type = type; page.name = file.name; page.hash = hash; page.blobId = uid('blob'); delete page.thumbnail; if (type === 'alphatex') page.text = await file.text(); else delete page.text
+  await saveBlob(page.blobId, file); await deleteBlob(oldBlobId); song.updatedAt = Date.now(); saveSongs(); state.reimportPageId = null; closeImportPreview(); renderLibrary(); await renderSong(song); setStatus('谱页已替换')
 }
 async function createSongFromPendingFiles() {
   const files = state.pendingFiles.slice(); if (!files.length) return
