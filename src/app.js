@@ -449,7 +449,7 @@ function openRenamePage(pageId) { const page = currentSong().pages.find((item) =
 function scheduleChromeHide() { clearTimeout(state.chromeTimer); document.documentElement.classList.remove('auto-hide-controls'); if (!state.immersive && !document.documentElement.classList.contains('landscape-mode')) return; state.chromeTimer = setTimeout(() => document.documentElement.classList.add('auto-hide-controls'), 3200) }
 function setImmersive(enabled) { state.immersive = enabled; document.documentElement.classList.toggle('immersive-mode', enabled); els.immersive.textContent = enabled ? '退出沉浸模式' : '沉浸模式'; scheduleChromeHide() }
 async function changeCover(file) {
-  const song = currentSong(); if (!song || !file || !file.type.startsWith('image/')) return setStatus('请选择 JPG 或 PNG 图片', true)
+  const song = currentSong(); const isImage = file && (file.type?.startsWith('image/') || /\.(jpe?g|png)$/i.test(file.name || '')); if (!song || !isImage) return setStatus('请选择 JPG 或 PNG 图片', true)
   const old = song.coverBlobId; song.coverBlobId = uid('cover'); await saveBlob(song.coverBlobId, file); if (old) await deleteBlob(old); song.updatedAt = Date.now(); saveSongs(); renderLibrary(); setStatus('曲目封面已更新')
 }
 async function toggleWakeLock() {
