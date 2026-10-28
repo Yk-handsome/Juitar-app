@@ -74,6 +74,7 @@ const state = {
 if (!state.currentSongId || !state.songs.some((song) => song.id === state.currentSongId)) state.currentSongId = state.songs[0].id
 
 const app = document.querySelector('#app')
+const bootFallback = document.querySelector('#bootFallback')
 app.innerHTML = '\
   <header class="topbar">\
     <button class="icon-button" id="libraryButton" aria-label="打开谱夹">📁 <span>谱夹</span></button>\
@@ -483,7 +484,7 @@ syncOrientation()
 saveSongs()
 renderLibrary()
 setSong(currentSong())
-renderSong(currentSong())
+renderSong(currentSong()).then(() => { if (bootFallback) bootFallback.hidden = true }).catch(() => {})
 
 function openIncomingAndroidFile() {
   if (!window.JuitarAndroid || !window.JuitarAndroid.incomingCount || window.JuitarAndroid.incomingCount() < 1) return

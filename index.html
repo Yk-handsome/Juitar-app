@@ -9,6 +9,9 @@
   </head>
   <body>
     <div id="app"></div>
+    <div id="bootFallback" style="position:fixed;inset:0;z-index:200;display:grid;place-items:center;padding:28px;background:#17191d;color:#f5eee7;font:16px/1.6 system-ui;text-align:center">
+      <div><strong>Juitar 正在加载</strong><p style="margin:10px 0 0;color:#b8b0a8;font-size:13px">如果这是直接双击的 HTML 文件，请用 APK 或运行 <code>npm run dev</code> 打开，浏览器才能加载本地谱面资源。</p></div>
+    </div>
     <script src="./alphatab/alphaTab.min.js"></script>
     <script src="./fflate/fflate.js"></script>
     <script type="module" src="./src/pdf-loader.js"></script>

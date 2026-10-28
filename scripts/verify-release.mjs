@@ -24,6 +24,10 @@ if (missing.length) {
 }
 
 const html = readFileSync(join(root, 'dist/index.html'), 'utf8')
+if (!html.includes('bootFallback')) {
+  console.error('发布验收失败，缺少直接打开 HTML 的加载提示')
+  process.exit(1)
+}
 for (const marker of ['./alphatab/alphaTab.min.js', './fflate/fflate.js', './src/app.js']) {
   if (!html.includes(marker)) {
     console.error('发布验收失败，入口缺少：' + marker)
