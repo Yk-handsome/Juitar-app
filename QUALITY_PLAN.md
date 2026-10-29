@@ -197,7 +197,7 @@ npm run verify:all
 - 多文件 SEND_MULTIPLE 入口注册。
 - WebView 页面无资源错误。
 
-真实手机专项仍需要设备在线后执行：
+后续真机专项：
 
 - 覆盖安装。
 - 文件管理器直接打开图片、PDF、GP。
@@ -206,9 +206,15 @@ npm run verify:all
 - Android 返回键层级关闭。
 - 横屏翻页。
 
+已完成真机首轮验证（设备 `79e64901` / `23116PN5BC`）：
+
+- `npm run verify:device` 通过，安装、启动、版本、Activity、VIEW/SEND_MULTIPLE 入口和 worker 资源检查通过。
+- 真机截图 `docs/screenshots/phone-debug/real-device-current.png` 显示真实 AlphaTex 六线谱和播放控制。
+- `JuitarWeb` 日志未出现 worker、PDF worker、WebView 资源或谱面错误。
+
 ## 当前风险
 
-- 真机不持续连接：真机连接后优先验证文件关联、分享和覆盖升级。
+- 真机不持续连接：后续优先验证文件关联、分享和覆盖升级。
 - 模拟器桌面 ANR：以 Juitar Activity、WebView 日志和页面截图为准。
 - Android 权限差异：使用 content URI 和临时授权。
 - 大 PDF 内存占用：后续加入懒加载。
