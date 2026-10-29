@@ -240,6 +240,7 @@ adb logcat -s JuitarWeb
 
 实机证据：
 
+- docs/screenshots/phone-debug/real-device-current.png：`23116PN5BC` 真机显示真实 AlphaTex 六线谱、顶栏、播放条和笔记入口。
 - docs/screenshots/phone-debug/after-fix.png：真实六线谱。
 - docs/screenshots/phone-debug/file-picker-fixed.png：系统文件选择器。
 - docs/screenshots/phone-debug/image-imported.png：图片谱导入结果。
