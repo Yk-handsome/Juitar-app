@@ -1,48 +1,51 @@
 package com.juitar.app;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
+import android.util.Base64;
+import android.util.Log;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.ConsoleMessage;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebChromeClient.FileChooserParams;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.webkit.WebChromeClient;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
-import android.webkit.ValueCallback;
-import android.webkit.JavascriptInterface;
-import android.webkit.WebChromeClient.FileChooserParams;
-import android.content.Intent;
-import android.net.Uri;
-import android.webkit.ConsoleMessage;
-import android.util.Log;
-import android.content.res.AssetManager;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.io.InputStreamReader;
-import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import android.util.Base64;
-import android.database.Cursor;
-import android.provider.OpenableColumns;
+import java.util.Locale;
 
 public final class MainActivity extends Activity {
     private WebView webView;
     private ValueCallback<Uri[]> fileChooserCallback;
     private static final int FILE_CHOOSER_REQUEST = 7107;
+    private static final int EXPORT_DOCUMENT_REQUEST = 7108;
     private ServerSocket server;
     private Thread serverThread;
     private final List<byte[]> incomingBytes = new ArrayList<>();
     private final List<String> incomingNames = new ArrayList<>();
     private final List<String> incomingMimes = new ArrayList<>();
+    private byte[] pendingExportBytes = null;
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         WebView.setWebContentsDebuggingEnabled(true);
@@ -58,20 +61,34 @@ public final class MainActivity extends Activity {
                 }
                 return super.shouldInterceptRequest(view, request);
             }
-            @Override public void onPageFinished(WebView view, String url) { Log.i("JuitarWeb", "page=" + url); view.evaluateJavascript("window.dispatchEvent(new Event('android-incoming-file'))", null); }
-            @Override public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) { Log.e("JuitarWeb", errorCode + " " + description + " " + failingUrl); }
+            @Override public void onPageFinished(WebView view, String url) {
+                Log.i("JuitarWeb", "page=" + url);
+                view.evaluateJavascript("window.dispatchEvent(new Event('android-incoming-file'))", null);
+            }
+            @Override public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                Log.e("JuitarWeb", errorCode + " " + description + " " + failingUrl);
+            }
         });
         webView.setWebChromeClient(new WebChromeClient() {
-            @Override public boolean onConsoleMessage(ConsoleMessage message) { Log.i("JuitarWeb", message.message() + " @" + message.sourceId() + ":" + message.lineNumber()); return true; }
+            @Override public boolean onConsoleMessage(ConsoleMessage message) {
+                Log.i("JuitarWeb", message.message() + " @" + message.sourceId() + ":" + message.lineNumber());
+                return true;
+            }
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (fileChooserCallback != null) fileChooserCallback.onReceiveValue(null);
                 fileChooserCallback = callback;
                 Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("*/*");
-                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false);
-                try { startActivityForResult(intent, FILE_CHOOSER_REQUEST); return true; }
-                catch (Exception error) { Log.e("JuitarWeb", "file chooser=" + error); fileChooserCallback = null; return false; }
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                try {
+                    startActivityForResult(intent, FILE_CHOOSER_REQUEST);
+                    return true;
+                } catch (Exception error) {
+                    Log.e("JuitarWeb", "file chooser=" + error);
+                    fileChooserCallback = null;
+                    return false;
+                }
             }
         });
         prepareIncomingFile(getIntent());
@@ -84,10 +101,11 @@ public final class MainActivity extends Activity {
         settings.setAllowFileAccessFromFileURLs(true);
         settings.setAllowUniversalAccessFromFileURLs(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
-        webView.setBackgroundColor(0xFF0D0E11);
+        webView.setBackgroundColor(0xFFFFFDF8);
         webView.loadUrl("https://appassets.androidplatform.net/assets/dist/index.html");
         setContentView(webView);
     }
+
     private void prepareIncomingFile(Intent intent) {
         Uri uri = intent == null ? null : intent.getData();
         if (intent != null && (Intent.ACTION_SEND.equals(intent.getAction()) || Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction()))) {
@@ -106,6 +124,7 @@ public final class MainActivity extends Activity {
         if (uri == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
         incomingBytes.clear(); incomingNames.clear(); incomingMimes.clear(); readIncomingUri(uri);
     }
+
     private void readIncomingUri(Uri uri) {
         try {
             InputStream input = getContentResolver().openInputStream(uri);
@@ -122,30 +141,63 @@ public final class MainActivity extends Activity {
             Log.i("JuitarWeb", "incoming=" + incomingNames.get(incomingNames.size() - 1) + " bytes=" + incomingBytes.get(incomingBytes.size() - 1).length);
         } catch (Exception error) { Log.e("JuitarWeb", "incoming file=" + error); }
     }
+
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
         prepareIncomingFile(intent);
         if (webView != null) webView.evaluateJavascript("window.dispatchEvent(new Event('android-incoming-file'))", null);
     }
+
+    private void dispatchExportResult(String status, String message) {
+        if (webView == null) return;
+        String safeMsg = message == null ? "" : message.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ");
+        String js = "window.dispatchEvent(new CustomEvent('android-export-result',{detail:{status:'" + status + "',message:'" + safeMsg + "'}}))";
+        runOnUiThread(() -> webView.evaluateJavascript(js, null));
+    }
+
     private final class IncomingFileBridge {
         @JavascriptInterface public void setKeepScreenOn(boolean enabled) {
-            runOnUiThread(() -> { if (enabled) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); });
+            runOnUiThread(() -> {
+                if (enabled) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            });
         }
         @JavascriptInterface public int incomingCount() { return incomingBytes.size(); }
         @JavascriptInterface public String incomingBase64At(int index) { return index >= 0 && index < incomingBytes.size() ? Base64.encodeToString(incomingBytes.get(index), Base64.NO_WRAP) : ""; }
         @JavascriptInterface public String incomingNameAt(int index) { return index >= 0 && index < incomingNames.size() ? incomingNames.get(index) : "imported-score"; }
         @JavascriptInterface public String incomingMimeAt(int index) { return index >= 0 && index < incomingMimes.size() ? incomingMimes.get(index) : "application/octet-stream"; }
         @JavascriptInterface public void consumeIncomingFile() { incomingBytes.clear(); incomingNames.clear(); incomingMimes.clear(); }
+        @JavascriptInterface public boolean exportFile(String filename, String mimeType, String base64Data) {
+            try {
+                pendingExportBytes = Base64.decode(base64Data, Base64.DEFAULT);
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType(mimeType == null || mimeType.isEmpty() ? "application/zip" : mimeType);
+                intent.putExtra(Intent.EXTRA_TITLE, filename == null || filename.isEmpty() ? "juitar-backup.zip" : filename);
+                runOnUiThread(() -> startActivityForResult(intent, EXPORT_DOCUMENT_REQUEST));
+                return true;
+            } catch (Exception error) {
+                pendingExportBytes = null;
+                Log.e("JuitarWeb", "export init=" + error);
+                dispatchExportResult("error", error.getMessage());
+                return false;
+            }
+        }
     }
+
     private WebResourceResponse assetResponse(String path) {
         try {
             String type = contentType(path);
             InputStream input = getAssets().open(path);
-            String encoding = type.startsWith("text/") || type.contains("javascript") || type.contains("xml") ? "UTF-8" : null;
+            String encoding = (type.startsWith("text/") || type.contains("javascript") || type.contains("xml") || type.contains("json")) ? "UTF-8" : null;
             return new WebResourceResponse(type, encoding, input);
-        } catch (IOException error) { Log.e("JuitarWeb", "asset=" + path + " " + error); return null; }
+        } catch (IOException error) {
+            Log.e("JuitarWeb", "asset=" + path + " " + error);
+            return null;
+        }
     }
+
     private void startAssetServer() {
         serverThread = new Thread(() -> {
             try {
@@ -156,6 +208,7 @@ public final class MainActivity extends Activity {
         serverThread.setDaemon(true);
         serverThread.start();
     }
+
     private void handle(Socket socket) {
         try (Socket s = socket) {
             BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
@@ -177,28 +230,65 @@ public final class MainActivity extends Activity {
             } catch (IOException error) { writeResponse(s, 404, "text/plain", error.toString().getBytes(StandardCharsets.UTF_8)); }
         } catch (IOException error) { Log.e("JuitarWeb", "handle=" + error); }
     }
+
     private void writeResponse(Socket socket, int status, String type, byte[] data) throws IOException {
         OutputStream out = socket.getOutputStream();
         String header = "HTTP/1.1 " + status + " OK\r\nContent-Type: " + type + "\r\nContent-Length: " + data.length + "\r\nConnection: close\r\n\r\n";
         out.write(header.getBytes(StandardCharsets.US_ASCII)); out.write(data); out.flush();
     }
+
     private String contentType(String path) {
-        if (path.endsWith(".js")) return "text/javascript";
-        if (path.endsWith(".css")) return "text/css";
-        if (path.endsWith(".html")) return "text/html";
-        if (path.endsWith(".svg")) return "image/svg+xml";
-        if (path.endsWith(".woff2")) return "font/woff2";
-        if (path.endsWith(".woff")) return "font/woff";
-        if (path.endsWith(".sf2")) return "application/octet-stream";
-        if (path.endsWith(".musicxml")) return "application/xml";
+        String lower = path == null ? "" : path.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".mjs") || lower.endsWith(".js")) return "text/javascript";
+        if (lower.endsWith(".css")) return "text/css";
+        if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+        if (lower.endsWith(".json") || lower.endsWith(".map")) return "application/json";
+        if (lower.endsWith(".wasm")) return "application/wasm";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".woff2")) return "font/woff2";
+        if (lower.endsWith(".woff")) return "font/woff";
+        if (lower.endsWith(".ttf")) return "font/ttf";
+        if (lower.endsWith(".otf")) return "font/otf";
+        if (lower.endsWith(".eot")) return "application/vnd.ms-fontobject";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".sf2")) return "application/octet-stream";
+        if (lower.endsWith(".musicxml") || lower.endsWith(".xml")) return "application/xml";
         return "application/octet-stream";
     }
+
     @Override public void onDestroy() {
         try { if (server != null) server.close(); } catch (IOException ignored) { }
         super.onDestroy();
     }
+
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == EXPORT_DOCUMENT_REQUEST) {
+            byte[] payload = pendingExportBytes;
+            pendingExportBytes = null;
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                dispatchExportResult("cancelled", "User cancelled export");
+                return;
+            }
+            if (payload == null) {
+                dispatchExportResult("error", "No export payload");
+                return;
+            }
+            try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+                if (out == null) throw new IOException("Cannot open destination URI");
+                out.write(payload);
+                out.flush();
+                Log.i("JuitarWeb", "export saved bytes=" + payload.length);
+                dispatchExportResult("saved", data.getData().toString());
+            } catch (Exception error) {
+                Log.e("JuitarWeb", "export write=" + error);
+                dispatchExportResult("error", error.getMessage());
+            }
+            return;
+        }
         if (requestCode != FILE_CHOOSER_REQUEST || fileChooserCallback == null) return;
         Uri[] results = null;
         if (resultCode == RESULT_OK && data != null) {
@@ -209,6 +299,7 @@ public final class MainActivity extends Activity {
         }
         fileChooserCallback.onReceiveValue(results); fileChooserCallback = null;
     }
+
     @Override public void onBackPressed() {
         if (webView != null) {
             webView.evaluateJavascript("(window.handleAndroidBack && window.handleAndroidBack()) || false", value -> {

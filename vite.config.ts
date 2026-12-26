@@ -6,9 +6,8 @@ import fs from 'node:fs'
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [vue(), tailwindcss(), {
-    name: 'native-entry-copy',
+    name: 'offline-worker-assets',
     generateBundle() {
-      this.emitFile({ type: 'asset', fileName: 'src/app.js', source: fs.readFileSync('src/app.js', 'utf8') })
       this.emitFile({ type: 'asset', fileName: 'assets/alphaTab.worker.mjs', source: fs.readFileSync('public/alphatab/alphaTab.worker.min.mjs', 'utf8') })
       this.emitFile({ type: 'asset', fileName: 'assets/alphaTab.worklet.mjs', source: fs.readFileSync('public/alphatab/alphaTab.worklet.min.mjs', 'utf8') })
     },

@@ -1,0 +1,2341 @@
+import {
+  DEFAULT_TEX,
+  SCHEMA_VERSION,
+  STORAGE_KEYS,
+  clamp01,
+  stripExt,
+  uid,
+  type PageMarker,
+  type PageSourceKind,
+  type RelativeAnchor,
+  type ScorePage,
+  type SongDocument,
+  type ThemeMode,
+  type TrashEntry,
+} from '../domain/model'
+import { migrateLegacyZipSong, migrateLibraryFromStorage } from '../domain/migrations'
+import {
+  buildLogicalPageIndex,
+  countSongLogicalPages,
+  findUnitByAnchor,
+  formatCompactPageProgress,
+  formatPageProgress,
+  makeUnitKey,
+  stepLogicalUnit,
+  type LogicalPageUnit,
+} from '../services/pdfIndexService'
+import {
+  captureViewportAnchor,
+  computeScrollTopForAnchor,
+  measurePageRectsFromDom,
+} from '../services/positionAnchorService'
+import { EpochGuard, type EpochToken } from '../services/epochGuard'
+import { createIndexedDbBlobStore, type BlobStoreAdapter } from '../services/blobStore'
+import { ICONS } from '../ui/icons'
+
+interface AlphaTabApiLike {
+  renderFinished: { on(fn: () => void): void }
+  error: { on(fn: (err: unknown) => void): void }
+  playerStateChanged: { on(fn: (ev: { state: number }) => void): void }
+  playerPositionChanged: { on(fn: (ev: { currentTick: number; endTick: number }) => void): void }
+  score?: { masterBars?: unknown[] }
+  playbackSpeed: number
+  playPause(): void
+  tex(source: string): void
+  load(data: Uint8Array): void
+  destroy?(): void
+}
+
+interface AlphaTabGlobal {
+  AlphaTabApi: new (host: HTMLElement, settings: Record<string, unknown>) => AlphaTabApiLike
+  synth: { PlayerState: { Playing: number } }
+}
+
+interface FflateGlobal {
+  zipSync(files: Record<string, Uint8Array>, options?: { level?: number }): Uint8Array
+  unzipSync(data: Uint8Array): Record<string, Uint8Array>
+}
+
+interface PdfPageLike {
+  getViewport(opts: { scale: number }): { width: number; height: number }
+  render(opts: { canvasContext: CanvasRenderingContext2D | null; viewport: { width: number; height: number } }): { promise: Promise<void> }
+}
+
+interface PdfDocumentLike {
+  numPages: number
+  getPage(pageNum: number): Promise<PdfPageLike>
+  destroy(): Promise<void>
+}
+
+export interface PdfJsLike {
+  getDocument(src: { data: Uint8Array }): { promise: Promise<PdfDocumentLike> }
+}
+
+interface JuitarAndroidBridge {
+  setKeepScreenOn?(enabled: boolean): void
+  incomingCount?(): number
+  incomingBase64At?(index: number): string
+  incomingNameAt?(index: number): string
+  incomingMimeAt?(index: number): string
+  consumeIncomingFile?(): void
+  exportFile?(filename: string, mimeType: string, base64Data: string): boolean
+}
+
+declare global {
+  interface Window {
+    alphaTab?: AlphaTabGlobal
+    fflate?: FflateGlobal
+    pdfjsReady?: Promise<PdfJsLike>
+    JuitarAndroid?: JuitarAndroidBridge
+    handleAndroidBack?: () => boolean
+    __juitarWorkspace?: WorkspaceHandle
+  }
+}
+
+export interface WorkspaceOptions {
+  root: HTMLElement
+  storage?: Storage
+  blobStore?: BlobStoreAdapter
+  getPdfJs?: () => Promise<PdfJsLike>
+  ensureExternalLibs?: () => Promise<void>
+  assetUrl?: (path: string) => string
+}
+
+export interface WorkspaceHandle {
+  getState: () => {
+    currentSongId: string
+    currentUnitKey: string | null
+    activeAnchor: RelativeAnchor | null
+    logicalUnits: LogicalPageUnit[]
+    songs: SongDocument[]
+    theme: ThemeMode
+  }
+  renderCurrentSong: () => Promise<number>
+  restoreAnchorNow: (anchor?: RelativeAnchor | null) => boolean
+  addMarkerAtCurrentSpot: (note: string, bpm?: number) => PageMarker | null
+  destroy: () => void
+}
+
+const VALID_THEMES: ThemeMode[] = ['light', 'dark', 'lowlight']
+const THEME_LABELS: Record<ThemeMode, string> = {
+  light: '浅色纸面',
+  dark: '深色护眼',
+  lowlight: '低光谱架',
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? '').replace(/[&<>"]/g, (char) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[char] || char
+  ))
+}
+
+function fileKind(file: File): PageSourceKind | null {
+  const name = file.name.toLowerCase()
+  if (file.type.startsWith('image/') || /\.(jpg|jpeg|png)$/i.test(name)) return 'image'
+  if (file.type === 'application/pdf' || name.endsWith('.pdf')) return 'pdf'
+  if (/\.(gp3|gp4|gp5|gpx)$/i.test(name)) return 'gp'
+  if (/\.(xml|musicxml)$/i.test(name) || file.type.includes('xml')) return 'musicxml'
+  if (name.endsWith('.atex') || file.type === 'text/x-alphatex') return 'alphatex'
+  return null
+}
+
+async function fileHash(file: File): Promise<string> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return `${file.name}:${file.size}`
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(binary)
+}
+
+export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
+  const root = options.root
+  const storage = options.storage ?? window.localStorage
+  const blobStore = options.blobStore ?? createIndexedDbBlobStore()
+  const assetUrl = options.assetUrl ?? ((path: string) => new URL(path, document.baseURI).href)
+  const ensureExternalLibs = options.ensureExternalLibs ?? (() => Promise.resolve())
+  const getPdfJs = options.getPdfJs ?? (() => {
+    if (window.pdfjsReady) return window.pdfjsReady
+    return new Promise<PdfJsLike>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('PDF 引擎未就绪')), 10000)
+      window.addEventListener('pdfjs-ready', () => {
+        clearTimeout(timer)
+        if (window.pdfjsReady) window.pdfjsReady.then(resolve, reject)
+        else reject(new Error('PDF 引擎不可用'))
+      }, { once: true })
+    })
+  })
+
+  const isMobile = /Android|iPhone|iPad/i.test(navigator.userAgent) || window.innerWidth <= 760
+  document.documentElement.classList.toggle('mobile-mode', isMobile)
+
+  const migrated = migrateLibraryFromStorage(storage)
+  const savedTheme = storage.getItem(STORAGE_KEYS.theme) as ThemeMode | null
+  const initialTheme: ThemeMode = savedTheme && VALID_THEMES.includes(savedTheme) ? savedTheme : 'light'
+
+  const epochGuard = new EpochGuard()
+
+  const state: {
+    songs: SongDocument[]
+    currentSongId: string
+    trash: TrashEntry[]
+    logicalUnits: LogicalPageUnit[]
+    currentUnitKey: string | null
+    activeAnchor: RelativeAnchor | null
+    api: AlphaTabApiLike | null
+    hasVector: boolean
+    bpm: number
+    playing: boolean
+    theme: ThemeMode
+    objectUrls: string[]
+    thumbnailUrls: string[]
+    pendingFiles: File[]
+    reimportPageId: string | null
+    libraryQuery: string
+    libraryFilter: 'all' | 'recent' | 'favorite'
+    songModalMode: 'create' | 'rename' | 'rename-page'
+    renamePageId: string | null
+    wakeLock: { release(): Promise<void> } | null
+    keepAwake: boolean
+    immersive: boolean
+    swipeStart: { x: number; y: number } | null
+    scrollSaveTimer: number
+    statusTimer: number
+    noteSaveTimer: number
+    resizeRestoreTimer: number
+    isRestoringAnchor: boolean
+    lastViewportW: number
+    lastViewportH: number
+    pendingMarkerAnchor: RelativeAnchor | null
+    editingMarkerId: string | null
+  } = {
+    songs: migrated.songs,
+    currentSongId: migrated.currentSongId,
+    trash: migrated.trash,
+    logicalUnits: [],
+    currentUnitKey: null,
+    activeAnchor: null,
+    api: null,
+    hasVector: false,
+    bpm: 90,
+    playing: false,
+    theme: initialTheme,
+    objectUrls: [],
+    thumbnailUrls: [],
+    pendingFiles: [],
+    reimportPageId: null,
+    libraryQuery: '',
+    libraryFilter: 'all',
+    songModalMode: 'create',
+    renamePageId: null,
+    wakeLock: null,
+    keepAwake: false,
+    immersive: false,
+    swipeStart: null,
+    scrollSaveTimer: 0,
+    statusTimer: 0,
+    noteSaveTimer: 0,
+    resizeRestoreTimer: 0,
+    isRestoringAnchor: false,
+    lastViewportW: 0,
+    lastViewportH: 0,
+    pendingMarkerAnchor: null,
+    editingMarkerId: null,
+  }
+
+  function applyTheme(theme: ThemeMode): void {
+    state.theme = theme
+    document.documentElement.dataset.theme = theme
+    storage.setItem(STORAGE_KEYS.theme, theme)
+  }
+  applyTheme(state.theme)
+
+  const bootFallback = document.querySelector<HTMLElement>('#bootFallback')
+  function hideBootFallback(): void {
+    if (bootFallback) {
+      bootFallback.hidden = true
+      bootFallback.style.display = 'none'
+    }
+  }
+
+  root.innerHTML = `
+    <div class="juitar-shell" id="juitarShell">
+      <header class="topbar" id="topbar">
+        <button type="button" class="icon-button" id="libraryButton" aria-label="打开谱夹">${ICONS.library}<span>谱夹</span></button>
+        <div class="current-title" id="songTitle"></div>
+        <button type="button" class="import-button" id="importButton" title="支持 JPG、PNG、PDF、GP3/4/5、GPX、MusicXML、AlphaTex">${ICONS.plus}<span>导入</span></button>
+        <input id="fileInput" type="file" hidden multiple accept=".jpg,.jpeg,.png,.pdf,.gp3,.gp4,.gp5,.gpx,.xml,.musicxml,.atex,image/jpeg,image/png,application/pdf,application/octet-stream,application/xml,text/xml,text/x-alphatex" />
+        <input id="zipInput" type="file" hidden accept=".zip,application/zip" />
+        <input id="coverInput" type="file" hidden accept="image/jpeg,image/png,.jpg,.jpeg,.png" />
+      </header>
+
+      <div class="resume-bar" id="resumeCapsuleBar" hidden>
+        <button type="button" class="resume-capsule" id="resumeCapsuleBtn" aria-label="一键回到续练位置">
+          <span class="resume-capsule-icon">${ICONS.resume}</span>
+          <span class="resume-capsule-text" id="resumeCapsuleText"></span>
+          <span class="resume-capsule-cta">回到标记</span>
+        </button>
+      </div>
+
+      <main class="score-main" id="scoreMain">
+        <div class="score-scroll" id="scoreScroll">
+          <div class="score-host" id="scoreHost" aria-live="polite"></div>
+        </div>
+        <div class="score-status" id="scoreStatus" role="status" aria-live="polite"></div>
+        <button type="button" class="exit-immersive-btn" id="exitImmersiveButton" aria-label="退出沉浸模式" hidden>
+          ${ICONS.exitFullscreen}<span>退出沉浸</span>
+        </button>
+      </main>
+
+      <footer class="stand-dock" id="standDock" aria-label="谱架底栏">
+        <button type="button" class="dock-btn dock-landscape-only" id="landscapeLibraryBtn" aria-label="打开谱夹">${ICONS.library}</button>
+        <div class="dock-nav" role="group" aria-label="翻页控制">
+          <button type="button" class="dock-btn" id="prevPage" aria-label="上一页">${ICONS.chevronLeft}</button>
+          <span class="dock-page-progress" id="scoreProgress">第 1 / 1 页</span>
+          <span class="dock-page-compact" id="landscapePage">1 / 1</span>
+          <button type="button" class="dock-btn" id="nextPage" aria-label="下一页">${ICONS.chevronRight}</button>
+        </div>
+        <button type="button" class="dock-pill dock-landscape-only" id="landscapeResumeBtn" aria-label="回到续练标记" hidden>${ICONS.resume}<span>续练</span></button>
+        <div class="dock-player" id="floatPlayer" hidden>
+          <button type="button" class="dock-play-btn" id="playButton" aria-label="播放或暂停">${ICONS.play}</button>
+          <button type="button" class="dock-step-btn" id="bpmDown" aria-label="降低 BPM">-5</button>
+          <strong class="dock-bpm" id="bpmValue">90 BPM</strong>
+          <button type="button" class="dock-step-btn" id="bpmUp" aria-label="提高 BPM">+5</button>
+        </div>
+        <div class="dock-actions">
+          <button type="button" class="dock-btn dock-accent-btn" id="addMarkerButton" aria-label="在当前位置添加标记">${ICONS.marker}<span>标记</span></button>
+          <button type="button" class="dock-btn" id="noteFab" aria-label="打开笔记与标记列表">${ICONS.note}<span>笔记</span></button>
+          <button type="button" class="dock-btn dock-landscape-only" id="landscapeImportBtn" aria-label="导入谱页">${ICONS.plus}</button>
+        </div>
+      </footer>
+
+      <div class="drawer-scrim" id="drawerScrim" hidden></div>
+
+      <aside class="library-drawer" id="libraryDrawer" aria-hidden="true">
+        <div class="drawer-head">
+          <strong>我的谱夹</strong>
+          <button type="button" class="close-button" id="closeLibrary" aria-label="关闭谱夹">${ICONS.close}</button>
+        </div>
+        <button type="button" class="new-song-button" id="newSongButton">${ICONS.plus}<span>新建曲子</span></button>
+        <section class="recent-strip" id="recentStrip"></section>
+        <div class="library-tools">
+          <input id="librarySearch" type="search" placeholder="搜索曲目、作者或调弦" />
+          <button type="button" data-library-filter="all" class="active">全部</button>
+          <button type="button" data-library-filter="recent">最近</button>
+          <button type="button" data-library-filter="favorite">收藏</button>
+        </div>
+        <p class="drawer-hint">打开即回到上次锚点位置，所有修改本地离线保存。</p>
+        <div class="library-list" id="libraryList"></div>
+        <section class="song-meta" id="songMeta">
+          <div class="song-meta-head"><strong>曲目资料</strong><span>自动保存</span></div>
+          <div class="song-meta-grid">
+            <label>作者<input id="songAuthor" /></label>
+            <label>调弦<input id="songTuning" placeholder="Standard" /></label>
+            <label>变调夹<input id="songCapo" type="number" min="0" max="24" /></label>
+            <label>默认 BPM<input id="songDefaultBpm" type="number" min="40" max="240" /></label>
+          </div>
+        </section>
+        <section class="page-manager" id="pageManager"></section>
+        <section class="library-actions">
+          <button type="button" id="themeToggleButton">${ICONS.theme}<span id="themeToggleLabel">主题：浅色纸面</span></button>
+          <button type="button" id="immersiveButton">${ICONS.fullscreen}<span>沉浸模式</span></button>
+          <button type="button" id="wakeLockButton">保持屏幕常亮</button>
+          <button type="button" id="renameSongButton">重命名当前曲目</button>
+          <button type="button" id="changeCoverButton">更换曲目封面</button>
+          <button type="button" id="clearCoverButton">清除曲目封面</button>
+          <button type="button" id="deleteSongButton">删除当前曲目</button>
+          <button type="button" id="exportZipButton">导出曲目备份</button>
+          <button type="button" id="importZipButton">导入曲目备份</button>
+          <button type="button" id="recentDeleteButton">最近删除</button>
+        </section>
+        <section class="trash-panel" id="trashPanel" hidden></section>
+      </aside>
+
+      <aside class="note-drawer" id="noteDrawer" aria-hidden="true">
+        <div class="drawer-handle"></div>
+        <div class="note-head">
+          <strong>《<span id="noteSongTitle"></span>》笔记与标记</strong>
+          <div class="note-head-right">
+            <span id="noteSaved">自动保存</span>
+            <button type="button" class="close-button" id="closeNoteDrawer" aria-label="关闭笔记">${ICONS.close}</button>
+          </div>
+        </div>
+        <div class="marker-list-section" id="markerListSection">
+          <div class="marker-list-head">
+            <span>页内位置标记</span>
+            <button type="button" class="inline-action-btn" id="addMarkerFromDrawer">${ICONS.marker}<span>在当前处加标记</span></button>
+          </div>
+          <div class="marker-list" id="markerList"></div>
+        </div>
+        <textarea id="noteEditor" placeholder="写下练习感受、指法、难点或下次要注意的地方…"></textarea>
+        <div class="note-footer">
+          <button type="button" class="note-anchor" id="restorePositionButton">回到上次阅读位置</button>
+          <span>点击遮罩或关闭按钮收起</span>
+        </div>
+      </aside>
+
+      <div class="marker-modal" id="markerModal" hidden>
+        <div class="modal-card">
+          <div class="modal-head">
+            <strong id="markerModalTitle">添加页内指法标记</strong>
+            <button type="button" class="close-button" id="cancelMarkerModal" aria-label="关闭">${ICONS.close}</button>
+          </div>
+          <p class="modal-subtitle" id="markerAnchorSummary">将锚定到当前谱面位置</p>
+          <label class="field-label" for="markerNoteInput">指法提醒 / 难点说明</label>
+          <textarea id="markerNoteInput" rows="3" maxlength="200" placeholder="例如：第7页中段换把，食指提前按3品横按"></textarea>
+          <label class="field-label" for="markerBpmInput">本段目标速度（BPM）</label>
+          <input id="markerBpmInput" type="number" min="40" max="240" value="90" />
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" id="cancelMarkerBottom">取消</button>
+            <button type="button" class="primary-button" id="saveMarkerButton">保存标记并生成续练</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="import-modal" id="importModal" hidden>
+        <div class="modal-card">
+          <div class="modal-head">
+            <strong>导入谱页</strong>
+            <button type="button" class="close-button" id="cancelImport" aria-label="关闭">${ICONS.close}</button>
+          </div>
+          <p class="modal-subtitle">支持图片、PDF、GP3/4/5、GPX、MusicXML 和 AlphaTex；一次可以选择多张谱页。</p>
+          <p class="modal-subtitle">已选择 <span id="importCount">0</span> 个文件。请选择放入位置。</p>
+          <div class="import-file-list" id="importFileList"></div>
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" id="importAsNew">新建曲目并加入</button>
+            <button type="button" class="primary-button" id="importIntoCurrent">加入当前曲目</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="new-song-modal" id="newSongModal" hidden>
+        <div class="modal-card">
+          <div class="modal-head">
+            <strong id="songModalTitle">新建曲子</strong>
+            <button type="button" class="close-button" id="cancelNewSong" aria-label="关闭">${ICONS.close}</button>
+          </div>
+          <p class="modal-subtitle" id="songModalHint">新曲目会先带一份可直接查看的六线谱模板，之后可以继续添加多张谱页。</p>
+          <label class="field-label" for="newSongName">曲名</label>
+          <input id="newSongName" type="text" maxlength="80" placeholder="例如：Hotel California" />
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" id="cancelNewSongBottom">取消</button>
+            <button type="button" class="primary-button" id="createNewSong">创建并打开</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `
+
+  const q = <T extends HTMLElement>(sel: string): T => {
+    const el = root.querySelector<T>(sel)
+    if (!el) throw new Error(`Missing required element: ${sel}`)
+    return el
+  }
+
+  const els = {
+    title: q<HTMLElement>('#songTitle'),
+    noteTitle: q<HTMLElement>('#noteSongTitle'),
+    scoreMain: q<HTMLElement>('#scoreMain'),
+    scroll: q<HTMLElement>('#scoreScroll'),
+    host: q<HTMLElement>('#scoreHost'),
+    status: q<HTMLElement>('#scoreStatus'),
+    resumeBar: q<HTMLElement>('#resumeCapsuleBar'),
+    resumeBtn: q<HTMLButtonElement>('#resumeCapsuleBtn'),
+    resumeText: q<HTMLElement>('#resumeCapsuleText'),
+    landscapeResumeBtn: q<HTMLButtonElement>('#landscapeResumeBtn'),
+    exitImmersiveBtn: q<HTMLButtonElement>('#exitImmersiveButton'),
+    standDock: q<HTMLElement>('#standDock'),
+    file: q<HTMLInputElement>('#fileInput'),
+    zipFile: q<HTMLInputElement>('#zipInput'),
+    coverFile: q<HTMLInputElement>('#coverInput'),
+    player: q<HTMLElement>('#floatPlayer'),
+    play: q<HTMLButtonElement>('#playButton'),
+    bpm: q<HTMLElement>('#bpmValue'),
+    progress: q<HTMLElement>('#scoreProgress'),
+    landscapePage: q<HTMLElement>('#landscapePage'),
+    prevPage: q<HTMLButtonElement>('#prevPage'),
+    nextPage: q<HTMLButtonElement>('#nextPage'),
+    addMarkerButton: q<HTMLButtonElement>('#addMarkerButton'),
+    noteFab: q<HTMLButtonElement>('#noteFab'),
+    scrim: q<HTMLElement>('#drawerScrim'),
+    library: q<HTMLElement>('#libraryDrawer'),
+    libraryList: q<HTMLElement>('#libraryList'),
+    recentStrip: q<HTMLElement>('#recentStrip'),
+    librarySearch: q<HTMLInputElement>('#librarySearch'),
+    author: q<HTMLInputElement>('#songAuthor'),
+    tuning: q<HTMLInputElement>('#songTuning'),
+    capo: q<HTMLInputElement>('#songCapo'),
+    defaultBpm: q<HTMLInputElement>('#songDefaultBpm'),
+    pageManager: q<HTMLElement>('#pageManager'),
+    trashPanel: q<HTMLElement>('#trashPanel'),
+    themeToggle: q<HTMLButtonElement>('#themeToggleButton'),
+    themeToggleLabel: q<HTMLElement>('#themeToggleLabel'),
+    immersive: q<HTMLButtonElement>('#immersiveButton'),
+    wakeLock: q<HTMLButtonElement>('#wakeLockButton'),
+    renameSong: q<HTMLButtonElement>('#renameSongButton'),
+    changeCover: q<HTMLButtonElement>('#changeCoverButton'),
+    clearCover: q<HTMLButtonElement>('#clearCoverButton'),
+    deleteSong: q<HTMLButtonElement>('#deleteSongButton'),
+    exportZip: q<HTMLButtonElement>('#exportZipButton'),
+    importZip: q<HTMLButtonElement>('#importZipButton'),
+    recentDelete: q<HTMLButtonElement>('#recentDeleteButton'),
+    noteDrawer: q<HTMLElement>('#noteDrawer'),
+    noteEditor: q<HTMLTextAreaElement>('#noteEditor'),
+    noteSaved: q<HTMLElement>('#noteSaved'),
+    markerList: q<HTMLElement>('#markerList'),
+    markerModal: q<HTMLElement>('#markerModal'),
+    markerModalTitle: q<HTMLElement>('#markerModalTitle'),
+    markerAnchorSummary: q<HTMLElement>('#markerAnchorSummary'),
+    markerNoteInput: q<HTMLTextAreaElement>('#markerNoteInput'),
+    markerBpmInput: q<HTMLInputElement>('#markerBpmInput'),
+    saveMarkerButton: q<HTMLButtonElement>('#saveMarkerButton'),
+    importModal: q<HTMLElement>('#importModal'),
+    importFileList: q<HTMLElement>('#importFileList'),
+    importCount: q<HTMLElement>('#importCount'),
+    newSongModal: q<HTMLElement>('#newSongModal'),
+    newSongName: q<HTMLInputElement>('#newSongName'),
+    songModalTitle: q<HTMLElement>('#songModalTitle'),
+    songModalHint: q<HTMLElement>('#songModalHint'),
+  }
+
+  els.themeToggleLabel.textContent = `主题：${THEME_LABELS[state.theme]}`
+
+  function currentSong(): SongDocument {
+    return state.songs.find((song) => song.id === state.currentSongId) || state.songs[0]
+  }
+
+  function saveSongs(): void {
+    storage.setItem(STORAGE_KEYS.songs, JSON.stringify(state.songs))
+    storage.setItem(STORAGE_KEYS.currentSong, state.currentSongId)
+    storage.setItem(STORAGE_KEYS.trash, JSON.stringify(state.trash))
+    storage.setItem(STORAGE_KEYS.dataVersion, '3')
+    storage.setItem(STORAGE_KEYS.schemaVersion, String(SCHEMA_VERSION))
+  }
+
+  function setStatus(text: string, error = false): void {
+    els.status.textContent = text
+    els.status.classList.toggle('error', error)
+    els.status.classList.toggle('visible', Boolean(text))
+    window.clearTimeout(state.statusTimer)
+    if (!error && text) {
+      state.statusTimer = window.setTimeout(() => els.status.classList.remove('visible'), 2200)
+    }
+  }
+
+  function setTitle(title: string): void {
+    els.title.textContent = title
+    els.title.title = title
+    els.noteTitle.textContent = title
+    document.title = `Juitar · ${title}`
+  }
+
+  function revokeObjectUrls(): void {
+    state.objectUrls.forEach((url) => URL.revokeObjectURL(url))
+    state.objectUrls = []
+  }
+
+  function revokeThumbnailUrls(): void {
+    state.thumbnailUrls.forEach((url) => URL.revokeObjectURL(url))
+    state.thumbnailUrls = []
+  }
+
+  function destroyApi(): void {
+    if (state.api && typeof state.api.destroy === 'function') {
+      try {
+        state.api.destroy()
+      } catch {
+        // ignore alphaTab destroy errors during teardown
+      }
+    }
+    state.api = null
+  }
+
+  function clearScore(nextToken: EpochToken): void {
+    void nextToken
+    destroyApi()
+    revokeObjectUrls()
+    els.host.replaceChildren()
+    els.host.className = 'score-host'
+    state.hasVector = false
+    state.playing = false
+    els.player.hidden = true
+    els.standDock.classList.remove('has-player')
+  }
+
+  function updateResumeCapsule(): void {
+    const song = currentSong()
+    const resume = song.resume
+    if (!resume) {
+      els.resumeBar.hidden = true
+      els.landscapeResumeBtn.hidden = true
+      return
+    }
+    const unit = findUnitByAnchor(state.logicalUnits, resume.anchor)
+    const pageLabel = unit
+      ? `第 ${unit.displayPageNum} / ${unit.totalDisplayPages} 页`
+      : resume.anchor.pdfPageNum
+        ? `第 ${resume.anchor.pdfPageNum} 页`
+        : '上次位置'
+    const preview = (resume.notePreview || '').trim()
+    const compactText = preview
+      ? `续练 · ${pageLabel} · ${preview.slice(0, 22)}${preview.length > 22 ? '…' : ''} · ${resume.bpm} BPM`
+      : `续练 · ${pageLabel} · ${resume.bpm} BPM`
+    els.resumeText.textContent = compactText
+    els.resumeBar.hidden = false
+    els.landscapeResumeBtn.hidden = false
+  }
+
+  function refreshProgressDisplay(): void {
+    const total = state.logicalUnits.length
+    if (total === 0) {
+      els.progress.textContent = '暂无谱页'
+      els.landscapePage.textContent = '0 / 0'
+      els.prevPage.disabled = true
+      els.nextPage.disabled = true
+      return
+    }
+    const activeIndex = Math.max(
+      0,
+      state.logicalUnits.findIndex((u) => u.unitKey === state.currentUnitKey),
+    )
+    const displayNum = activeIndex + 1
+    els.progress.textContent = formatPageProgress(displayNum, total)
+    els.landscapePage.textContent = formatCompactPageProgress(displayNum, total)
+    els.prevPage.disabled = activeIndex <= 0
+    els.nextPage.disabled = activeIndex >= total - 1
+  }
+
+  function renderMarkersOnScore(): void {
+    const song = currentSong()
+    els.host.querySelectorAll('.marker-layer').forEach((layer) => layer.replaceChildren())
+    for (const marker of song.markers) {
+      const unitKey = makeUnitKey(marker.anchor.pageId, marker.anchor.pdfPageNum)
+      const pageEl =
+        els.host.querySelector<HTMLElement>(`.logical-page[data-unit-key="${CSS.escape(unitKey)}"]`) ||
+        els.host.querySelector<HTMLElement>(`.logical-page[data-page-id="${CSS.escape(marker.anchor.pageId)}"]`)
+      if (!pageEl) continue
+      const layer = pageEl.querySelector<HTMLElement>('.marker-layer')
+      if (!layer) continue
+      const pin = document.createElement('div')
+      pin.className = 'page-marker-pin'
+      pin.dataset.markerId = marker.id
+      if (marker.anchor.pdfPageNum) pin.dataset.pdfPage = String(marker.anchor.pdfPageNum)
+      pin.dataset.relY = String(marker.anchor.relY)
+      pin.style.top = `${(clamp01(marker.anchor.relY) * 100).toFixed(2)}%`
+      pin.innerHTML = `
+        <span class="marker-guide-line"></span>
+        <button type="button" class="marker-badge" data-marker-open="${escapeHtml(marker.id)}" aria-label="查看标记：${escapeHtml(marker.note || marker.label)}">
+          <span class="marker-badge-icon">${ICONS.marker}</span>
+          <span class="marker-badge-text">${escapeHtml(marker.note || marker.label)}</span>
+        </button>
+      `
+      pin.querySelector<HTMLButtonElement>('[data-marker-open]')?.addEventListener('click', (event) => {
+        event.stopPropagation()
+        openMarkerModal(marker.anchor, marker)
+      })
+      layer.append(pin)
+    }
+  }
+
+  function renderMarkerListInDrawer(): void {
+    const song = currentSong()
+    if (!song.markers.length) {
+      els.markerList.innerHTML = '<div class="marker-empty">暂无位置标记，滑到难点后点击底栏「标记」即可锚定页内位置。</div>'
+      return
+    }
+    els.markerList.innerHTML = song.markers
+      .map((marker) => {
+        const unit = findUnitByAnchor(state.logicalUnits, marker.anchor)
+        const where = unit
+          ? `第 ${unit.displayPageNum} / ${unit.totalDisplayPages} 页 · ${Math.round(marker.anchor.relY * 100)}%`
+          : marker.anchor.pdfPageNum
+            ? `第 ${marker.anchor.pdfPageNum} 页 · ${Math.round(marker.anchor.relY * 100)}%`
+            : `${Math.round(marker.anchor.relY * 100)}%`
+        return `
+          <div class="marker-list-item" data-marker-jump="${escapeHtml(marker.id)}">
+            <div class="marker-list-copy">
+              <strong>${escapeHtml(where)}${marker.bpm ? ` · ${marker.bpm} BPM` : ''}</strong>
+              <p>${escapeHtml(marker.note || marker.label)}</p>
+            </div>
+            <button type="button" class="marker-list-del" data-marker-delete="${escapeHtml(marker.id)}" aria-label="删除标记">${ICONS.trash}</button>
+          </div>
+        `
+      })
+      .join('')
+
+    els.markerList.querySelectorAll<HTMLElement>('[data-marker-jump]').forEach((row) => {
+      row.addEventListener('click', (event) => {
+        if ((event.target as HTMLElement).closest('[data-marker-delete]')) return
+        const marker = song.markers.find((m) => m.id === row.dataset.markerJump)
+        if (!marker) return
+        closeNotes()
+        restoreAnchorNow(marker.anchor)
+        pulseMarker(marker.id)
+      })
+    })
+    els.markerList.querySelectorAll<HTMLButtonElement>('[data-marker-delete]').forEach((btn) => {
+      btn.addEventListener('click', (event) => {
+        event.stopPropagation()
+        const id = btn.dataset.markerDelete
+        song.markers = song.markers.filter((m) => m.id !== id)
+        if (song.resume?.markerId === id) {
+          const fallback = song.markers[0]
+          song.resume = fallback
+            ? { anchor: fallback.anchor, bpm: fallback.bpm || song.defaultBpm, markerId: fallback.id, notePreview: fallback.note, updatedAt: Date.now() }
+            : null
+        }
+        song.updatedAt = Date.now()
+        saveSongs()
+        renderMarkersOnScore()
+        renderMarkerListInDrawer()
+        updateResumeCapsule()
+        setStatus('已删除位置标记')
+      })
+    })
+  }
+
+  function pulseMarker(markerId: string): void {
+    const pin = els.host.querySelector<HTMLElement>(`.page-marker-pin[data-marker-id="${CSS.escape(markerId)}"]`)
+    if (!pin) return
+    pin.classList.remove('pulse')
+    void pin.offsetWidth
+    pin.classList.add('pulse')
+  }
+
+  function captureAndRecordCurrentAnchor(persistImmediately = false): RelativeAnchor | null {
+    const song = currentSong()
+    const rects = measurePageRectsFromDom(els.scroll, '.logical-page')
+    if (!rects.length) return null
+    const captured = captureViewportAnchor(
+      song.id,
+      els.scroll.scrollTop,
+      els.scroll.clientHeight || window.innerHeight,
+      rects,
+    )
+    if (!captured) return null
+
+    state.currentUnitKey = captured.unitKey
+    state.activeAnchor = captured.anchor
+    song.lastPageId = captured.anchor.pageId
+    song.lastPdfPageNum = captured.anchor.pdfPageNum
+    song.lastScrollTop = Math.round(els.scroll.scrollTop)
+    song.lastAnchor = captured.anchor
+
+    refreshProgressDisplay()
+    window.clearTimeout(state.scrollSaveTimer)
+    if (persistImmediately) {
+      saveSongs()
+    } else {
+      state.scrollSaveTimer = window.setTimeout(saveSongs, 240)
+    }
+    return captured.anchor
+  }
+
+  function restoreAnchorNow(targetAnchor?: RelativeAnchor | null): boolean {
+    const song = currentSong()
+    const anchor = targetAnchor ?? state.activeAnchor ?? song.lastAnchor ?? song.resume?.anchor
+    if (!anchor) return false
+    const rects = measurePageRectsFromDom(els.scroll, '.logical-page')
+    if (!rects.length) return false
+
+    const targetScrollTop = computeScrollTopForAnchor(
+      anchor,
+      els.scroll.clientHeight || window.innerHeight,
+      els.scroll.scrollHeight,
+      rects,
+    )
+    if (targetScrollTop === null) return false
+
+    state.isRestoringAnchor = true
+    els.scroll.scrollTop = targetScrollTop
+    state.activeAnchor = { ...anchor }
+    state.currentUnitKey = makeUnitKey(anchor.pageId, anchor.pdfPageNum)
+    song.lastPageId = anchor.pageId
+    song.lastPdfPageNum = anchor.pdfPageNum
+    song.lastScrollTop = targetScrollTop
+    song.lastAnchor = { ...anchor }
+    state.lastViewportW = els.scroll.clientWidth
+    state.lastViewportH = els.scroll.clientHeight
+    refreshProgressDisplay()
+    saveSongs()
+
+    requestAnimationFrame(() => {
+      state.isRestoringAnchor = false
+    })
+    return true
+  }
+
+  function stepPage(delta: number): void {
+    const nextUnit = stepLogicalUnit(state.logicalUnits, state.currentUnitKey, delta)
+    if (!nextUnit) return
+    const targetAnchor: RelativeAnchor = {
+      songId: currentSong().id,
+      pageId: nextUnit.pageId,
+      pdfPageNum: nextUnit.pdfPageNum,
+      relY: 0.12,
+      relX: 0.5,
+    }
+    const restored = restoreAnchorNow(targetAnchor)
+    if (!restored) {
+      const node = els.host.querySelector<HTMLElement>(`.logical-page[data-unit-key="${CSS.escape(nextUnit.unitKey)}"]`)
+      node?.scrollIntoView({ behavior: 'auto', block: 'start' })
+      captureAndRecordCurrentAnchor(true)
+    }
+  }
+
+  function jumpToPageId(pageId: string): void {
+    const unit = state.logicalUnits.find((u) => u.pageId === pageId)
+    if (!unit) return
+    restoreAnchorNow({
+      songId: currentSong().id,
+      pageId: unit.pageId,
+      pdfPageNum: unit.pdfPageNum,
+      relY: 0.12,
+      relX: 0.5,
+    })
+  }
+
+  function addMarkerAtCurrentSpot(note: string, bpm?: number): PageMarker | null {
+    const song = currentSong()
+    const anchor = state.pendingMarkerAnchor || state.activeAnchor || captureAndRecordCurrentAnchor(true) || (
+      song.pages[0]
+        ? { songId: song.id, pageId: song.pages[0].id, pdfPageNum: song.pages[0].type === 'pdf' ? 1 : undefined, relY: 0.5, relX: 0.5 }
+        : null
+    )
+    if (!anchor) return null
+
+    const cleanNote = note.trim() || '重点练习位置'
+    const resolvedBpm = Math.max(40, Math.min(240, Number(bpm) || state.bpm || song.defaultBpm || 90))
+    const unit = findUnitByAnchor(state.logicalUnits, anchor)
+    const label = unit
+      ? `第 ${unit.displayPageNum} / ${unit.totalDisplayPages} 页`
+      : anchor.pdfPageNum
+        ? `第 ${anchor.pdfPageNum} 页`
+        : '谱面标记'
+    const now = Date.now()
+
+    let savedMarker: PageMarker
+    if (state.editingMarkerId) {
+      const existing = song.markers.find((m) => m.id === state.editingMarkerId)
+      if (existing) {
+        existing.note = cleanNote
+        existing.bpm = resolvedBpm
+        existing.label = label
+        existing.updatedAt = now
+        savedMarker = existing
+      } else {
+        savedMarker = { id: uid('marker'), anchor: { ...anchor }, label, note: cleanNote, bpm: resolvedBpm, createdAt: now, updatedAt: now }
+        song.markers.unshift(savedMarker)
+      }
+    } else {
+      savedMarker = { id: uid('marker'), anchor: { ...anchor }, label, note: cleanNote, bpm: resolvedBpm, createdAt: now, updatedAt: now }
+      song.markers.unshift(savedMarker)
+    }
+
+    // Keep song note synced if empty or append concise fingering note when helpful
+    if (!song.note.trim()) {
+      song.note = `${label}：${cleanNote}`
+      els.noteEditor.value = song.note
+    }
+
+    song.resume = {
+      anchor: { ...savedMarker.anchor },
+      bpm: resolvedBpm,
+      markerId: savedMarker.id,
+      notePreview: cleanNote,
+      updatedAt: now,
+    }
+    song.lastAnchor = { ...savedMarker.anchor }
+    song.lastPageId = savedMarker.anchor.pageId
+    song.lastPdfPageNum = savedMarker.anchor.pdfPageNum
+    song.updatedAt = now
+    state.activeAnchor = { ...savedMarker.anchor }
+
+    saveSongs()
+    renderMarkersOnScore()
+    renderMarkerListInDrawer()
+    updateResumeCapsule()
+    pulseMarker(savedMarker.id)
+    setStatus(`已标记 ${label} 并更新续练胶囊`)
+    return savedMarker
+  }
+
+  function openMarkerModal(anchor?: RelativeAnchor | null, existing?: PageMarker | null): void {
+    const resolved = anchor || captureAndRecordCurrentAnchor(false) || state.activeAnchor
+    if (!resolved) {
+      setStatus('当前曲目没有可标记的谱页', true)
+      return
+    }
+    state.pendingMarkerAnchor = { ...resolved }
+    state.editingMarkerId = existing ? existing.id : null
+    const unit = findUnitByAnchor(state.logicalUnits, resolved)
+    const where = unit
+      ? `第 ${unit.displayPageNum} / ${unit.totalDisplayPages} 页 · 纵向 ${Math.round(resolved.relY * 100)}%`
+      : resolved.pdfPageNum
+        ? `第 ${resolved.pdfPageNum} 页 · 纵向 ${Math.round(resolved.relY * 100)}%`
+        : `纵向 ${Math.round(resolved.relY * 100)}%`
+    els.markerModalTitle.textContent = existing ? '编辑页内指法标记' : '添加页内指法标记'
+    els.markerAnchorSummary.textContent = `锚定位置：${where}（旋屏与重开自动保持）`
+    els.markerNoteInput.value = existing ? existing.note : ''
+    els.markerBpmInput.value = String(existing?.bpm || state.bpm || currentSong().defaultBpm || 90)
+    els.markerModal.hidden = false
+    requestAnimationFrame(() => els.markerNoteInput.focus())
+  }
+
+  function closeMarkerModal(): void {
+    els.markerModal.hidden = true
+    state.pendingMarkerAnchor = null
+    state.editingMarkerId = null
+  }
+
+  function enablePinchZoom(stage: HTMLElement, image: HTMLImageElement): void {
+    const pointers: Record<number, PointerEvent> = {}
+    const song = currentSong()
+    let scale = Math.max(1, Math.min(3.5, Number(song.imageScale) || 1))
+    let pinchActive = false
+    let pinchDistance = 0
+    let pinchScale = scale
+    image.style.transform = `scale(${scale})`
+
+    stage.addEventListener('pointerdown', (event) => {
+      try { stage.setPointerCapture(event.pointerId) } catch { /* ignore */ }
+      pointers[event.pointerId] = event
+    })
+    stage.addEventListener('pointermove', (event) => {
+      if (!pointers[event.pointerId]) return
+      pointers[event.pointerId] = event
+      const pts = Object.values(pointers)
+      if (pts.length < 2) return
+      const distance = Math.hypot(pts[0].clientX - pts[1].clientX, pts[0].clientY - pts[1].clientY)
+      if (!pinchActive) {
+        pinchActive = true
+        pinchDistance = distance
+        pinchScale = scale
+      }
+      if (pinchDistance > 0) {
+        scale = Math.max(1, Math.min(3.5, pinchScale * (distance / pinchDistance)))
+        image.style.transform = `scale(${scale})`
+        pinchDistance = distance
+        pinchScale = scale
+      }
+    })
+    const clearPointer = (event: PointerEvent) => {
+      delete pointers[event.pointerId]
+      if (Object.keys(pointers).length < 2 && pinchActive) {
+        pinchActive = false
+        song.imageScale = scale
+        saveSongs()
+      }
+    }
+    stage.addEventListener('pointerup', clearPointer)
+    stage.addEventListener('pointercancel', clearPointer)
+    stage.addEventListener('dblclick', () => {
+      scale = 1
+      image.style.transform = 'scale(1)'
+      song.imageScale = 1
+      saveSongs()
+      setStatus('已恢复适应宽度')
+    })
+  }
+
+  function createLogicalPageShell(unit: LogicalPageUnit, extraClass: string): HTMLElement {
+    const section = document.createElement('section')
+    section.className = `score-page logical-page ${extraClass}`
+    section.dataset.unitKey = unit.unitKey
+    section.dataset.pageId = unit.pageId
+    if (unit.pdfPageNum) section.dataset.pdfPage = String(unit.pdfPageNum)
+    section.dataset.displayPage = String(unit.displayPageNum)
+
+    const badge = document.createElement('div')
+    badge.className = 'page-label'
+    badge.textContent = unit.pdfPageNum
+      ? `第 ${unit.displayPageNum} / ${unit.totalDisplayPages} 页 · PDF #${unit.pdfPageNum}`
+      : `第 ${unit.displayPageNum} / ${unit.totalDisplayPages} 页`
+
+    const markerLayer = document.createElement('div')
+    markerLayer.className = 'marker-layer'
+
+    section.append(badge, markerLayer)
+    return section
+  }
+
+  function appendImagePage(page: ScorePage, blob: Blob, unit: LogicalPageUnit): void {
+    const stage = createLogicalPageShell(unit, 'image-stage')
+    const image = document.createElement('img')
+    image.alt = page.name
+    image.draggable = false
+    image.loading = 'lazy'
+    image.decoding = 'async'
+    const url = URL.createObjectURL(blob)
+    state.objectUrls.push(url)
+    image.src = url
+    stage.append(image)
+    els.host.append(stage)
+    enablePinchZoom(stage, image)
+  }
+
+  function appendMissingPage(page: ScorePage, index: number, message = '谱页文件不可用'): void {
+    const unit: LogicalPageUnit = {
+      unitKey: makeUnitKey(page.id),
+      unitIndex: index,
+      displayPageNum: index + 1,
+      totalDisplayPages: Math.max(1, state.logicalUnits.length),
+      pageId: page.id,
+      pageIndex: index,
+      pageType: page.type,
+      pageName: page.name,
+    }
+    const stage = createLogicalPageShell(unit, 'missing-page')
+    const body = document.createElement('div')
+    body.className = 'missing-page-copy'
+    body.innerHTML = `
+      <strong>${escapeHtml(page.name || '未命名谱页')}</strong>
+      <p>${escapeHtml(message)}</p>
+      <small>请重新导入这一页，或从备份恢复曲目。</small>
+      <button class="missing-reimport" type="button">重新导入谱页</button>
+    `
+    body.querySelector<HTMLButtonElement>('.missing-reimport')?.addEventListener('click', () => {
+      state.reimportPageId = page.id
+      els.file.click()
+      setStatus(`请选择替换《${page.name || '此谱页'}》的文件`)
+    })
+    stage.append(body)
+    els.host.append(stage)
+  }
+
+  async function appendPdfPage(
+    song: SongDocument,
+    page: ScorePage,
+    blob: Blob,
+    pageIndex: number,
+    token: EpochToken,
+    targetAnchor: RelativeAnchor | null,
+  ): Promise<void> {
+    const pdfjs = await getPdfJs()
+    if (!epochGuard.isCurrent(token)) return
+    const pdf = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise
+    let destroyed = false
+    const safeDestroy = () => {
+      if (destroyed) return
+      destroyed = true
+      pdf.destroy().catch(() => {})
+    }
+    epochGuard.registerCleanup(safeDestroy)
+
+    try {
+      if (!epochGuard.isCurrent(token)) return
+      if (page.pageCount !== pdf.numPages) {
+        page.pageCount = pdf.numPages
+        saveSongs()
+      }
+
+      // Rebuild song's full logical page index now that real PDF numPages is known
+      state.logicalUnits = buildLogicalPageIndex(song.pages)
+      refreshProgressDisplay()
+      updateResumeCapsule()
+
+      const firstPdfPage = await pdf.getPage(1)
+      if (!epochGuard.isCurrent(token)) return
+      const defaultViewport = firstPdfPage.getViewport({ scale: 1 })
+      const defaultRatio = defaultViewport.width / Math.max(1, defaultViewport.height)
+
+      const pdfUnits = state.logicalUnits.filter((u) => u.pageId === page.id)
+      const wrappers = new Map<number, { shell: HTMLElement; frame: HTMLElement }>()
+
+      for (const unit of pdfUnits) {
+        const shell = createLogicalPageShell(unit, 'pdf-stage pdf-page-unit')
+        const frame = document.createElement('div')
+        frame.className = 'pdf-page-frame'
+        frame.style.aspectRatio = `${defaultRatio.toFixed(4)}`
+        shell.append(frame)
+        els.host.append(shell)
+        wrappers.set(unit.pdfPageNum || 1, { shell, frame })
+      }
+
+      // Render markers & immediately jump to target anchor BEFORE heavy canvas draws finish
+      renderMarkersOnScore()
+      if (targetAnchor && targetAnchor.pageId === page.id) {
+        restoreAnchorNow(targetAnchor)
+      }
+
+      // Prioritize rendering target anchor page first if present so user sees crisp content immediately
+      const order: number[] = []
+      const priorityPage = targetAnchor?.pageId === page.id && targetAnchor.pdfPageNum
+        ? Math.max(1, Math.min(pdf.numPages, targetAnchor.pdfPageNum))
+        : 1
+      order.push(priorityPage)
+      for (let p = 1; p <= pdf.numPages; p += 1) {
+        if (p !== priorityPage) order.push(p)
+      }
+
+      const dpr = Math.min(2, window.devicePixelRatio || 1)
+      for (let i = 0; i < order.length; i += 1) {
+        const pageNum = order[i]
+        if (!epochGuard.isCurrent(token)) return
+        if (i > 0 && i % 3 === 0) {
+          await new Promise<void>((resolve) => {
+            if ('requestIdleCallback' in window) {
+              (window as unknown as { requestIdleCallback(cb: () => void, opts?: { timeout: number }): void }).requestIdleCallback(() => resolve(), { timeout: 100 })
+            } else {
+              setTimeout(resolve, 0)
+            }
+          })
+        }
+        if (!epochGuard.isCurrent(token)) return
+        const pdfPage = pageNum === 1 ? firstPdfPage : await pdf.getPage(pageNum)
+        if (!epochGuard.isCurrent(token)) return
+
+        const base = pdfPage.getViewport({ scale: 1 })
+        const hostWidth = Math.max(320, els.scroll.clientWidth || window.innerWidth || 393)
+        const renderScale = Math.max(1, (hostWidth * dpr) / base.width)
+        const viewport = pdfPage.getViewport({ scale: renderScale })
+
+        const canvas = document.createElement('canvas')
+        canvas.className = 'pdf-canvas'
+        canvas.width = Math.ceil(viewport.width)
+        canvas.height = Math.ceil(viewport.height)
+        canvas.dataset.pdfPage = String(pageNum)
+        canvas.setAttribute('aria-label', `${page.name} 第 ${pageNum} 页`)
+
+        const entry = wrappers.get(pageNum)
+        if (!entry) continue
+        entry.frame.style.aspectRatio = `${(base.width / Math.max(1, base.height)).toFixed(4)}`
+        entry.frame.replaceChildren(canvas)
+
+        await pdfPage.render({ canvasContext: canvas.getContext('2d'), viewport }).promise
+        if (!epochGuard.isCurrent(token)) return
+
+        if (pageNum === 1 && !page.thumbnail) {
+          try {
+            const thumb = document.createElement('canvas')
+            const thumbW = 220
+            const thumbH = Math.max(1, Math.round(canvas.height * (thumbW / Math.max(1, canvas.width))))
+            thumb.width = thumbW
+            thumb.height = thumbH
+            thumb.getContext('2d')?.drawImage(canvas, 0, 0, thumbW, thumbH)
+            page.thumbnail = thumb.toDataURL('image/jpeg', 0.55)
+            song.updatedAt = Date.now()
+            saveSongs()
+            renderLibrary()
+          } catch {
+            // ignore thumbnail capture failures on headless/mocked canvases
+          }
+        }
+      }
+
+      if (epochGuard.isCurrent(token) && targetAnchor && targetAnchor.pageId === page.id) {
+        restoreAnchorNow(targetAnchor)
+      }
+      void pageIndex
+    } finally {
+      safeDestroy()
+    }
+  }
+
+  function createAlphaTabApi(host: HTMLElement, kind: PageSourceKind, token: EpochToken): AlphaTabApiLike {
+    const alphaTab = window.alphaTab
+    if (!alphaTab?.AlphaTabApi) {
+      throw new Error('当前页面未加载 alphaTab，请使用 npm run dev 或 APK')
+    }
+    const api = new alphaTab.AlphaTabApi(host, {
+      core: {
+        engine: 'svg',
+        scriptFile: assetUrl('alphatab/alphaTab.min.js'),
+        fontDirectory: assetUrl('font/'),
+      },
+      display: {
+        scale: isMobile ? 0.86 : 1.05,
+        staveProfile: kind === 'musicxml' ? 'default' : 'tab',
+        layoutMode: 'page',
+      },
+      player: {
+        enablePlayer: true,
+        soundFont: assetUrl('soundfont/sonivox.sf2'),
+      },
+    })
+    api.renderFinished.on(() => {
+      if (!epochGuard.isCurrent(token)) return
+      state.hasVector = true
+      els.player.hidden = false
+      els.standDock.classList.add('has-player')
+      hideBootFallback()
+      setStatus(`真实谱面已渲染 · ${countSongLogicalPages(currentSong().pages)} 页`)
+    })
+    api.error.on((error) => {
+      if (!epochGuard.isCurrent(token)) return
+      const msg = error && typeof error === 'object' && 'message' in error ? String((error as { message: unknown }).message) : String(error)
+      setStatus(`谱面错误：${msg}`, true)
+    })
+    api.playerStateChanged.on((event) => {
+      if (!epochGuard.isCurrent(token)) return
+      state.playing = event.state === alphaTab.synth.PlayerState.Playing
+      els.play.classList.toggle('playing', state.playing)
+      els.play.innerHTML = state.playing ? ICONS.pause : ICONS.play
+    })
+    api.playerPositionChanged.on((event) => {
+      if (!epochGuard.isCurrent(token) || !state.playing || !api.score?.masterBars?.length) return
+      const total = api.score.masterBars.length
+      const barIndex = Math.max(0, Math.min(total - 1, Math.floor((event.currentTick / Math.max(event.endTick, 1)) * total)))
+      const target = host.querySelector(`[data-bar-index="${barIndex}"]`)
+      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+    return api
+  }
+
+  async function appendVectorPage(
+    page: ScorePage,
+    blob: Blob | null,
+    unit: LogicalPageUnit,
+    token: EpochToken,
+  ): Promise<boolean> {
+    await ensureExternalLibs()
+    if (!epochGuard.isCurrent(token)) return false
+
+    const stage = createLogicalPageShell(unit, 'score-vector-page')
+    const host = document.createElement('div')
+    host.className = 'vector-host'
+    stage.append(host)
+    els.host.append(stage)
+
+    const api = createAlphaTabApi(host, page.type, token)
+    state.api = api
+    const rendered = new Promise<boolean>((resolve) => {
+      let settled = false
+      const finish = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        resolve(ok)
+      }
+      api.renderFinished.on(() => finish(true))
+      api.error.on(() => finish(false))
+      window.setTimeout(() => finish(false), 12000)
+    })
+
+    if (page.type === 'alphatex') {
+      const text = page.text || (blob ? await blob.text() : DEFAULT_TEX)
+      api.tex(text)
+    } else if (blob) {
+      api.load(new Uint8Array(await blob.arrayBuffer()))
+    } else {
+      return false
+    }
+
+    const ok = await rendered
+    if (!ok) stage.remove()
+    return ok
+  }
+
+  async function renderSong(song: SongDocument, isSongSwitch = false): Promise<number> {
+    const token = isSongSwitch ? epochGuard.nextSong() : epochGuard.nextRender()
+    clearScore(token)
+    setTitle(song.title)
+    setStatus(`正在打开《${song.title}》…`)
+
+    state.logicalUnits = buildLogicalPageIndex(song.pages)
+    const preferredAnchor = song.lastAnchor || song.resume?.anchor || null
+    state.activeAnchor = preferredAnchor ? { ...preferredAnchor } : null
+    state.currentUnitKey = preferredAnchor ? makeUnitKey(preferredAnchor.pageId, preferredAnchor.pdfPageNum) : (state.logicalUnits[0]?.unitKey ?? null)
+    refreshProgressDisplay()
+    updateResumeCapsule()
+    renderMarkerListInDrawer()
+
+    if (!song.pages.length) {
+      els.host.innerHTML = '<div class="empty-score"><strong>还没有谱页</strong><p>点击右上角「导入」，一次选择多张图片或 PDF。</p></div>'
+      hideBootFallback()
+      return 0
+    }
+
+    let failedPages = 0
+    for (let index = 0; index < song.pages.length; index += 1) {
+      const page = song.pages[index]
+      const blob = page.blobId ? await blobStore.readBlob(page.blobId) : null
+      if (!epochGuard.isCurrent(token)) return failedPages
+      const unit = state.logicalUnits.find((u) => u.pageId === page.id) || {
+        unitKey: makeUnitKey(page.id),
+        unitIndex: index,
+        displayPageNum: index + 1,
+        totalDisplayPages: Math.max(1, state.logicalUnits.length),
+        pageId: page.id,
+        pageIndex: index,
+        pageType: page.type,
+        pageName: page.name,
+      }
+      try {
+        if (page.type === 'image') {
+          if (blob) appendImagePage(page, blob, unit)
+          else { failedPages += 1; appendMissingPage(page, index) }
+        } else if (page.type === 'pdf') {
+          if (blob) await appendPdfPage(song, page, blob, index, token, preferredAnchor)
+          else { failedPages += 1; appendMissingPage(page, index) }
+        } else if (page.type === 'gp' || page.type === 'musicxml' || page.type === 'alphatex') {
+          if (page.type === 'alphatex' || blob) {
+            const ok = await appendVectorPage(page, blob, unit, token)
+            if (!ok) {
+              failedPages += 1
+              appendMissingPage(page, index, '谱面渲染失败，请重新导入文件')
+            }
+          } else {
+            failedPages += 1
+            appendMissingPage(page, index, '矢量谱文件不可用')
+          }
+        } else {
+          failedPages += 1
+          appendMissingPage(page, index, '暂不支持此谱页格式')
+        }
+      } catch (error) {
+        failedPages += 1
+        const msg = error instanceof Error ? error.message : '文件可能已损坏'
+        appendMissingPage(page, index, `加载失败：${msg}`)
+      }
+    }
+
+    if (!epochGuard.isCurrent(token)) return failedPages
+
+    state.logicalUnits = buildLogicalPageIndex(song.pages)
+    renderMarkersOnScore()
+    renderMarkerListInDrawer()
+    updateResumeCapsule()
+    hideBootFallback()
+
+    const totalPages = state.logicalUnits.length
+    setStatus(
+      `${totalPages} 页谱面已打开${failedPages ? `，${failedPages} 页需要重新导入` : ''}`,
+      failedPages > 0,
+    )
+
+    requestAnimationFrame(() => {
+      if (!epochGuard.isCurrent(token)) return
+      const restored = restoreAnchorNow(preferredAnchor)
+      if (!restored) {
+        els.scroll.scrollTop = Number(song.lastScrollTop) || 0
+        captureAndRecordCurrentAnchor(false)
+      }
+      state.lastViewportW = els.scroll.clientWidth
+      state.lastViewportH = els.scroll.clientHeight
+      refreshProgressDisplay()
+    })
+
+    return failedPages
+  }
+
+  function syncSongMeta(): void {
+    const song = currentSong()
+    els.author.value = song.author || ''
+    els.tuning.value = song.tuning || 'Standard'
+    els.capo.value = String(song.capo || 0)
+    els.defaultBpm.value = String(song.defaultBpm || 90)
+  }
+
+  function setSong(song: SongDocument): void {
+    // Before switching away, persist current song's active anchor if valid
+    const prev = currentSong()
+    if (prev && prev.id !== song.id && state.activeAnchor && state.activeAnchor.songId === prev.id) {
+      prev.lastAnchor = { ...state.activeAnchor }
+      prev.lastPageId = state.activeAnchor.pageId
+      prev.lastPdfPageNum = state.activeAnchor.pdfPageNum
+      prev.lastScrollTop = Math.round(els.scroll.scrollTop)
+    }
+
+    state.currentSongId = song.id
+    state.bpm = Number(song.defaultBpm) || 90
+    els.bpm.textContent = `${state.bpm} BPM`
+    song.lastOpenedAt = Date.now()
+    song.updatedAt = Date.now()
+    saveSongs()
+    setTitle(song.title)
+    els.noteEditor.value = song.note || ''
+    syncSongMeta()
+    renderLibrary()
+  }
+
+  function isBlobReferencedElsewhere(blobId: string, skipSongId: string | null = null): boolean {
+    for (const song of state.songs) {
+      if (song.id !== skipSongId && song.coverBlobId === blobId) return true
+      if (song.pages.some((p) => p.blobId === blobId)) return true
+    }
+    for (const entry of state.trash) {
+      if (entry.kind === 'song' && entry.song?.coverBlobId === blobId) return true
+      const pages = entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])
+      if (pages.some((p) => p?.blobId === blobId)) return true
+    }
+    return false
+  }
+
+  async function cleanupExpiredTrashAndOrphans(): Promise<void> {
+    const referenced = new Set<string>()
+    for (const song of state.songs) {
+      if (song.coverBlobId) referenced.add(song.coverBlobId)
+      for (const p of song.pages) if (p.blobId) referenced.add(p.blobId)
+    }
+    for (const entry of state.trash) {
+      if (entry.kind === 'song' && entry.song?.coverBlobId) referenced.add(entry.song.coverBlobId)
+      const pages = entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])
+      for (const p of pages) if (p?.blobId) referenced.add(p.blobId)
+    }
+    await blobStore.cleanupOrphanBlobs(referenced)
+  }
+
+  function renderTrash(): void {
+    if (!state.trash.length) {
+      els.trashPanel.innerHTML = '<div class="trash-empty">最近删除为空</div>'
+      return
+    }
+    els.trashPanel.innerHTML = `
+      <div class="trash-head"><strong>最近删除</strong><button type="button" id="closeTrash">收起</button></div>
+      ${state.trash.map((item) => `
+        <div class="trash-item">
+          <span>${item.kind === 'page' ? '谱页' : '曲目'}</span>
+          <strong>${escapeHtml(item.page?.name || item.song?.title || '未命名')}</strong>
+          <button type="button" data-restore="${escapeHtml(item.id)}">恢复</button>
+          <button type="button" data-purge="${escapeHtml(item.id)}">永久删除</button>
+        </div>
+      `).join('')}
+    `
+    els.trashPanel.querySelector('#closeTrash')?.addEventListener('click', () => { els.trashPanel.hidden = true })
+    els.trashPanel.querySelectorAll<HTMLButtonElement>('[data-restore]').forEach((btn) => {
+      btn.addEventListener('click', () => restoreTrash(btn.dataset.restore || ''))
+    })
+    els.trashPanel.querySelectorAll<HTMLButtonElement>('[data-purge]').forEach((btn) => {
+      btn.addEventListener('click', () => { void purgeTrash(btn.dataset.purge || '') })
+    })
+  }
+
+  function restoreTrash(id: string): void {
+    const item = state.trash.find((e) => e.id === id)
+    if (!item) return
+    if (item.kind === 'page' && item.page) {
+      const song = state.songs.find((e) => e.id === item.songId)
+      if (song) song.pages.splice(Math.min(item.index ?? song.pages.length, song.pages.length), 0, item.page)
+    }
+    if (item.kind === 'song' && item.song) state.songs.unshift(item.song)
+    state.trash = state.trash.filter((e) => e.id !== id)
+    saveSongs()
+    renderLibrary()
+    renderTrash()
+    void renderSong(currentSong())
+    setStatus('已恢复')
+  }
+
+  async function purgeTrash(id: string): Promise<void> {
+    const item = state.trash.find((e) => e.id === id)
+    if (!item || !window.confirm('永久删除后无法恢复，确定继续吗？')) return
+    const pages = item.kind === 'page' ? [item.page] : (item.song?.pages || [])
+    state.trash = state.trash.filter((e) => e.id !== id)
+    if (item.kind === 'song' && item.song?.coverBlobId && !isBlobReferencedElsewhere(item.song.coverBlobId)) {
+      await blobStore.deleteBlob(item.song.coverBlobId)
+    }
+    for (const p of pages) {
+      if (p?.blobId && !isBlobReferencedElsewhere(p.blobId)) await blobStore.deleteBlob(p.blobId)
+    }
+    saveSongs()
+    renderTrash()
+    setStatus('已永久删除并释放文件空间')
+  }
+
+  function renderLibrary(): void {
+    const current = currentSong()
+    els.clearCover.hidden = !current.coverBlobId
+    const recentSongs = [...state.songs].sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0)).slice(0, 3)
+
+    els.recentStrip.innerHTML = `
+      <div class="recent-strip-head"><strong>最近打开</strong><span>${recentSongs.length} 首</span></div>
+      <div class="recent-strip-list">
+        ${recentSongs.map((song) => `
+          <button type="button" class="recent-card ${song.id === current.id ? 'active' : ''}" data-recent-song="${escapeHtml(song.id)}">
+            <span class="recent-card-icon">${song.favorite ? ICONS.starFilled : ICONS.music}</span>
+            <strong>${escapeHtml(song.title)}</strong>
+            <small>${countSongLogicalPages(song.pages)} 页</small>
+          </button>
+        `).join('')}
+      </div>
+    `
+    els.recentStrip.querySelectorAll<HTMLButtonElement>('[data-recent-song]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const song = state.songs.find((item) => item.id === btn.dataset.recentSong)
+        if (!song) return
+        setSong(song)
+        closeLibrary()
+        await renderSong(song, true)
+      })
+    })
+
+    revokeThumbnailUrls()
+    const query = state.libraryQuery.trim().toLowerCase()
+    let songs = state.songs.filter((song) => !query || [song.title, song.author, song.tuning].filter(Boolean).join(' ').toLowerCase().includes(query))
+    if (state.libraryFilter === 'favorite') songs = songs.filter((s) => s.favorite)
+    if (state.libraryFilter === 'recent') songs = [...songs].sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0)).slice(0, 12)
+
+    els.libraryList.innerHTML = songs.map((song) => `
+      <button type="button" class="library-item ${song.id === current.id ? 'active' : ''}" data-song-id="${escapeHtml(song.id)}">
+        <span class="library-thumb" data-song-thumb="${escapeHtml(song.id)}"><span>${song.favorite ? ICONS.starFilled : ICONS.music}</span></span>
+        <span class="library-copy">
+          <strong>${escapeHtml(song.title)}</strong>
+          <small>${countSongLogicalPages(song.pages)} 页 · ${escapeHtml(song.tuning || 'Standard')}${song.capo ? ` · Capo ${song.capo}` : ''} · ${song.defaultBpm || 90} BPM${song.markers.length ? ` · ${song.markers.length} 个标记` : ''}</small>
+        </span>
+        <span class="library-arrow">${ICONS.chevronRight}</span>
+      </button>
+    `).join('') || '<div class="library-empty">没有找到曲目</div>'
+
+    els.libraryList.querySelectorAll<HTMLButtonElement>('[data-song-id]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const song = state.songs.find((item) => item.id === btn.dataset.songId)
+        if (!song) return
+        setSong(song)
+        closeLibrary()
+        await renderSong(song, true)
+      })
+    })
+
+    els.pageManager.innerHTML = `
+      <div class="page-manager-head">
+        <strong>《${escapeHtml(current.title)}》的谱页</strong>
+        <span>${countSongLogicalPages(current.pages)} 页 <button type="button" class="fav-btn" data-favorite-song aria-label="收藏当前曲目">${current.favorite ? ICONS.starFilled : ICONS.star}</button></span>
+      </div>
+      ${current.pages.map((page, index) => `
+        <div class="page-manager-item" data-page-jump="${escapeHtml(page.id)}">
+          <span class="page-thumb" data-page-thumb="${escapeHtml(page.id)}"></span>
+          <span class="page-manager-index">${index + 1}</span>
+          <span class="page-manager-name">${escapeHtml(page.name || page.type.toUpperCase())}${page.type === 'pdf' && page.pageCount ? ` (${page.pageCount} 页)` : ''}</span>
+          <button type="button" data-page-rename="${escapeHtml(page.id)}" aria-label="重命名谱页">${ICONS.edit}</button>
+          <button type="button" data-page-up="${escapeHtml(page.id)}" aria-label="上移谱页">${ICONS.arrowUp}</button>
+          <button type="button" data-page-down="${escapeHtml(page.id)}" aria-label="下移谱页">${ICONS.arrowDown}</button>
+          <button type="button" data-page-remove="${escapeHtml(page.id)}" aria-label="删除谱页">${ICONS.close}</button>
+        </div>
+      `).join('')}
+    `
+
+    els.pageManager.querySelectorAll<HTMLButtonElement>('[data-page-up]').forEach((btn) => btn.addEventListener('click', () => movePage(btn.dataset.pageUp || '', -1)))
+    els.pageManager.querySelectorAll<HTMLButtonElement>('[data-page-down]').forEach((btn) => btn.addEventListener('click', () => movePage(btn.dataset.pageDown || '', 1)))
+    els.pageManager.querySelectorAll<HTMLButtonElement>('[data-page-remove]').forEach((btn) => btn.addEventListener('click', () => removePage(btn.dataset.pageRemove || '')))
+    els.pageManager.querySelectorAll<HTMLButtonElement>('[data-page-rename]').forEach((btn) => btn.addEventListener('click', (e) => { e.stopPropagation(); openRenamePage(btn.dataset.pageRename || '') }))
+    els.pageManager.querySelectorAll<HTMLElement>('[data-page-jump]').forEach((item) => item.addEventListener('click', (e) => { if (!(e.target as HTMLElement).closest('button')) { closeLibrary(); jumpToPageId(item.dataset.pageJump || '') } }))
+    els.pageManager.querySelector('[data-favorite-song]')?.addEventListener('click', () => { current.favorite = !current.favorite; saveSongs(); renderLibrary() })
+    els.library.querySelectorAll<HTMLButtonElement>('[data-library-filter]').forEach((btn) => btn.classList.toggle('active', btn.dataset.libraryFilter === state.libraryFilter))
+    renderTrash()
+    void hydrateThumbnails(songs, current)
+  }
+
+  async function hydrateThumbnails(songs: SongDocument[], current: SongDocument): Promise<void> {
+    const token = epochGuard.current()
+    for (const song of songs) {
+      if (!epochGuard.isSameSong(token)) return
+      const target = els.libraryList.querySelector<HTMLElement>(`[data-song-thumb="${CSS.escape(song.id)}"]`)
+      if (!target) continue
+      if (song.coverBlobId) {
+        const blob = await blobStore.readBlob(song.coverBlobId)
+        if (!blob || !epochGuard.isSameSong(token)) continue
+        const url = URL.createObjectURL(blob)
+        state.thumbnailUrls.push(url)
+        target.style.backgroundImage = `url("${url}")`
+        target.classList.add('has-image')
+        continue
+      }
+      const page = song.pages.find((entry) => entry.thumbnail || (entry.type === 'image' && entry.blobId))
+      if (!page) continue
+      if (page.thumbnail) {
+        target.style.backgroundImage = `url("${page.thumbnail}")`
+        target.classList.add('has-image')
+      } else if (page.blobId) {
+        const blob = await blobStore.readBlob(page.blobId)
+        if (!blob || !epochGuard.isSameSong(token)) continue
+        const url = URL.createObjectURL(blob)
+        state.thumbnailUrls.push(url)
+        target.style.backgroundImage = `url("${url}")`
+        target.classList.add('has-image')
+      }
+    }
+    for (const page of current.pages) {
+      if (!epochGuard.isSameSong(token)) return
+      const target = els.pageManager.querySelector<HTMLElement>(`[data-page-thumb="${CSS.escape(page.id)}"]`)
+      if (!target) continue
+      if (page.thumbnail) {
+        target.style.backgroundImage = `url("${page.thumbnail}")`
+        target.classList.add('has-image')
+      } else if (page.type === 'image' && page.blobId) {
+        const blob = await blobStore.readBlob(page.blobId)
+        if (!blob || !epochGuard.isSameSong(token)) continue
+        const url = URL.createObjectURL(blob)
+        state.thumbnailUrls.push(url)
+        target.style.backgroundImage = `url("${url}")`
+        target.classList.add('has-image')
+      }
+    }
+  }
+
+  function movePage(pageId: string, delta: number): void {
+    const song = currentSong()
+    const index = song.pages.findIndex((p) => p.id === pageId)
+    const next = index + delta
+    if (index < 0 || next < 0 || next >= song.pages.length) return
+    ;[song.pages[index], song.pages[next]] = [song.pages[next], song.pages[index]]
+    song.updatedAt = Date.now()
+    saveSongs()
+    renderLibrary()
+    void renderSong(song)
+  }
+
+  function removePage(pageId: string): void {
+    const song = currentSong()
+    if (song.pages.length <= 1) { setStatus('至少保留一页谱面', true); return }
+    const index = song.pages.findIndex((p) => p.id === pageId)
+    const page = song.pages[index]
+    if (!page || !window.confirm('移到最近删除？')) return
+    song.pages.splice(index, 1)
+    state.trash.unshift({ id: uid('trash'), kind: 'page', songId: song.id, page, index, deletedAt: Date.now() })
+    song.updatedAt = Date.now()
+    saveSongs()
+    renderLibrary()
+    void renderSong(song)
+    setStatus('谱页已移到最近删除')
+  }
+
+  function deleteCurrentSong(): void {
+    const song = currentSong()
+    if (state.songs.length <= 1) { setStatus('至少保留一首曲目', true); return }
+    if (!window.confirm('移到最近删除？')) return
+    state.trash.unshift({ id: uid('trash'), kind: 'song', song: { ...song, pages: song.pages.map((p) => ({ ...p })) }, deletedAt: Date.now() })
+    state.songs = state.songs.filter((item) => item.id !== song.id)
+    state.currentSongId = state.songs[0].id
+    saveSongs()
+    renderLibrary()
+    setSong(currentSong())
+    void renderSong(currentSong(), true)
+    setStatus('曲目已移到最近删除')
+  }
+
+  function openImportPreview(files: File[]): void {
+    state.pendingFiles = [...files].sort((l, r) => l.name.localeCompare(r.name, undefined, { numeric: true, sensitivity: 'base' }))
+    els.importCount.textContent = String(state.pendingFiles.length)
+    const labels: Record<PageSourceKind, string> = { image: '图片谱', pdf: 'PDF', gp: 'Guitar Pro', musicxml: 'MusicXML', alphatex: 'AlphaTex' }
+    els.importFileList.innerHTML =
+      '<div class="import-sort-hint">已按文件名中的数字自动排序</div>' +
+      state.pendingFiles.map((file, idx) => {
+        const type = fileKind(file)
+        return `<div class="import-file-row ${type ? '' : 'unsupported'}"><span>${idx + 1}</span><strong>${escapeHtml(file.name)}</strong><small>${type ? labels[type] : '不支持的格式'} · ${Math.round(file.size / 1024)} KB</small></div>`
+      }).join('')
+    els.importModal.hidden = false
+  }
+
+  function closeImportPreview(): void {
+    els.importModal.hidden = true
+    state.pendingFiles = []
+  }
+
+  async function replaceMissingPage(file: File): Promise<void> {
+    const song = currentSong()
+    const page = song.pages.find((item) => item.id === state.reimportPageId)
+    const type = fileKind(file)
+    if (!page || !type) { state.reimportPageId = null; setStatus('替换失败，请选择支持的谱页格式', true); return }
+    const hash = await fileHash(file)
+    if (song.pages.some((item) => item.id !== page.id && item.hash === hash)) {
+      state.reimportPageId = null
+      setStatus('这个文件已经存在于当前曲目中', true)
+      return
+    }
+    const oldBlobId = page.blobId
+    page.type = type
+    page.name = file.name
+    page.hash = hash
+    page.blobId = uid('blob')
+    delete page.thumbnail
+    delete page.pageCount
+    if (type === 'alphatex') page.text = await file.text()
+    else delete page.text
+    await blobStore.saveBlob(page.blobId, file)
+    if (oldBlobId) await blobStore.deleteBlob(oldBlobId)
+    song.updatedAt = Date.now()
+    saveSongs()
+    state.reimportPageId = null
+    closeImportPreview()
+    renderLibrary()
+    const failed = await renderSong(song)
+    setStatus(`谱页已替换${failed ? `，仍有 ${failed} 页需要重新导入` : ''}`, failed > 0)
+  }
+
+  async function createSongFromPendingFiles(): Promise<void> {
+    const files = state.pendingFiles.slice()
+    if (!files.length) return
+    if (!files.some((file) => fileKind(file))) {
+      closeImportPreview()
+      setStatus('没有可导入的谱页文件，请选择图片、PDF、GP、MusicXML 或 AlphaTex', true)
+      return
+    }
+    const title = stripExt(files[0].name) || '新曲目'
+    const now = Date.now()
+    const song: SongDocument = {
+      schemaVersion: SCHEMA_VERSION,
+      id: uid('song'),
+      title,
+      author: '',
+      tuning: 'Standard',
+      capo: 0,
+      defaultBpm: 90,
+      favorite: false,
+      imageScale: 1,
+      note: '',
+      coverBlobId: null,
+      lastPageId: null,
+      lastPdfPageNum: undefined,
+      lastScrollTop: 0,
+      lastAnchor: null,
+      markers: [],
+      segments: [],
+      resume: null,
+      createdAt: now,
+      updatedAt: now,
+      lastOpenedAt: now,
+      pages: [],
+    }
+    state.songs = [song, ...state.songs]
+    setSong(song)
+    closeImportPreview()
+    await addFilesToCurrentSong(files, true)
+  }
+
+  async function addFilesToCurrentSong(files: File[], isNewSong = false): Promise<void> {
+    const song = currentSong()
+    const accepted: ScorePage[] = []
+    let duplicates = 0
+    let unsupported = 0
+    for (const file of files) {
+      const type = fileKind(file)
+      if (!type) { unsupported += 1; continue }
+      const hash = await fileHash(file)
+      if (song.pages.some((p) => p.hash && p.hash === hash)) { duplicates += 1; continue }
+      const page: ScorePage = { id: uid('page'), type, name: file.name, hash, blobId: uid('blob') }
+      if (type === 'alphatex') page.text = await file.text()
+      await blobStore.saveBlob(page.blobId!, file)
+      accepted.push(page)
+    }
+    if (!accepted.length) {
+      setStatus(duplicates ? '这些谱页已经存在，未重复添加' : '没有识别到支持的谱页格式', true)
+      return
+    }
+    song.pages.push(...accepted)
+    song.updatedAt = Date.now()
+    saveSongs()
+    renderLibrary()
+    const failedPages = await renderSong(song, isNewSong)
+    const skipped: string[] = []
+    if (duplicates) skipped.push(`重复 ${duplicates} 个`)
+    if (unsupported) skipped.push(`不支持格式 ${unsupported} 个`)
+    if (failedPages) skipped.push(`渲染失败 ${failedPages} 页`)
+    setStatus(`${accepted.length} 个谱页已添加到《${song.title}》${skipped.length ? `，跳过 ${skipped.join('、')}` : ''}`, skipped.length > 0)
+  }
+
+  async function changeCover(file: File): Promise<void> {
+    const song = currentSong()
+    const isImage = Boolean(file && (file.type?.startsWith('image/') || /\.(jpe?g|png)$/i.test(file.name || '')))
+    if (!song || !isImage) { setStatus('请选择 JPG 或 PNG 图片', true); return }
+    const old = song.coverBlobId
+    song.coverBlobId = uid('cover')
+    await blobStore.saveBlob(song.coverBlobId, file)
+    if (old && !isBlobReferencedElsewhere(old, song.id)) await blobStore.deleteBlob(old)
+    song.updatedAt = Date.now()
+    saveSongs()
+    renderLibrary()
+    setStatus('曲目封面已更新')
+  }
+
+  async function clearCover(): Promise<void> {
+    const song = currentSong()
+    if (!song?.coverBlobId || !window.confirm('清除当前曲目封面？')) return
+    const old = song.coverBlobId
+    song.coverBlobId = null
+    if (!isBlobReferencedElsewhere(old, song.id)) await blobStore.deleteBlob(old)
+    song.updatedAt = Date.now()
+    saveSongs()
+    renderLibrary()
+    setStatus('已恢复默认曲目封面')
+  }
+
+  async function toggleWakeLock(): Promise<void> {
+    if (state.wakeLock || state.keepAwake) {
+      if (state.wakeLock) await state.wakeLock.release().catch(() => {})
+      state.wakeLock = null
+      state.keepAwake = false
+      window.JuitarAndroid?.setKeepScreenOn?.(false)
+      els.wakeLock.textContent = '保持屏幕常亮'
+      setStatus('已关闭屏幕常亮')
+      return
+    }
+    if (window.JuitarAndroid?.setKeepScreenOn) {
+      window.JuitarAndroid.setKeepScreenOn(true)
+      state.keepAwake = true
+      els.wakeLock.textContent = '关闭屏幕常亮'
+      setStatus('屏幕将保持常亮')
+      return
+    }
+    const nav = navigator as Navigator & { wakeLock?: { request(type: 'screen'): Promise<{ release(): Promise<void> }> } }
+    if (!nav.wakeLock) { setStatus('当前设备不支持屏幕常亮', true); return }
+    try {
+      state.wakeLock = await nav.wakeLock.request('screen')
+      state.keepAwake = true
+      els.wakeLock.textContent = '关闭屏幕常亮'
+      setStatus('屏幕将保持常亮')
+    } catch (error) {
+      setStatus(`无法开启屏幕常亮：${error instanceof Error ? error.message : String(error)}`, true)
+    }
+  }
+
+  async function exportZip(): Promise<void> {
+    await ensureExternalLibs()
+    const song = currentSong()
+    if (!window.fflate?.zipSync) { setStatus('备份组件未加载', true); return }
+    const missingPages: string[] = []
+    const files: Record<string, Uint8Array> = {
+      'song.json': new TextEncoder().encode(JSON.stringify(song, null, 2)),
+      'notes.txt': new TextEncoder().encode(song.note || ''),
+    }
+    const cover = song.coverBlobId ? await blobStore.readBlob(song.coverBlobId) : null
+    if (cover) files[`cover/cover${cover.type === 'image/png' ? '.png' : '.jpg'}`] = new Uint8Array(await cover.arrayBuffer())
+    for (let i = 0; i < song.pages.length; i += 1) {
+      const page = song.pages[i]
+      const blob = page.blobId ? await blobStore.readBlob(page.blobId) : null
+      if (blob) {
+        files[`pages/${String(i + 1).padStart(3, '0')}-${page.name.replace(/[\\/]/g, '_')}`] = new Uint8Array(await blob.arrayBuffer())
+      } else if (page.type !== 'alphatex') {
+        missingPages.push(page.name || `第 ${i + 1} 页`)
+      }
+    }
+    files['manifest.json'] = new TextEncoder().encode(JSON.stringify({
+      app: 'Juitar',
+      schemaVersion: SCHEMA_VERSION,
+      exportedAt: new Date().toISOString(),
+      pageCount: song.pages.length,
+      missingPages,
+      coverMissing: Boolean(song.coverBlobId && !cover),
+    }, null, 2))
+    const zipped = window.fflate.zipSync(files, { level: 6 })
+    const fileName = `${song.title}-备份.zip`
+
+    if (window.JuitarAndroid?.exportFile) {
+      const started = window.JuitarAndroid.exportFile(fileName, 'application/zip', bytesToBase64(zipped))
+      if (started) {
+        setStatus('请选择保存备份的位置…')
+        return
+      }
+    }
+
+    const blobBytes = new Uint8Array(zipped.byteLength)
+    blobBytes.set(zipped)
+    const url = URL.createObjectURL(new Blob([blobBytes], { type: 'application/zip' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = fileName
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    setStatus(`曲目备份已导出${missingPages.length ? `，${missingPages.length} 页文件缺失` : ''}`, missingPages.length > 0)
+  }
+
+  async function importZipFile(file: File): Promise<void> {
+    await ensureExternalLibs()
+    if (!window.fflate?.unzipSync) { setStatus('备份组件未加载', true); return }
+    try {
+      const files = window.fflate.unzipSync(new Uint8Array(await file.arrayBuffer()))
+      const decoder = new TextDecoder()
+      if (!files['manifest.json'] || !files['song.json']) throw new Error('不是 Juitar 备份文件')
+      const manifest = JSON.parse(decoder.decode(files['manifest.json'])) as {
+        app?: string
+        schemaVersion?: number
+        pageCount?: number
+        missingPages?: string[]
+        coverMissing?: boolean
+      }
+      if (manifest.app !== 'Juitar' || Number(manifest.schemaVersion) > SCHEMA_VERSION) {
+        throw new Error('备份版本不兼容')
+      }
+      const songData = JSON.parse(decoder.decode(files['song.json'])) as { title?: string; pages?: ScorePage[] }
+      if (!songData.title || !Array.isArray(songData.pages)) throw new Error('备份曲目结构无效')
+      if (manifest.pageCount != null && Number(manifest.pageCount) !== songData.pages.length) {
+        throw new Error('备份谱页数量不一致，文件可能已损坏')
+      }
+      const baseTitle = `${songData.title}（恢复）`
+      let restoredTitle = baseTitle
+      let suffix = 2
+      while (state.songs.some((s) => s.title === restoredTitle)) restoredTitle = `${baseTitle} ${suffix++}`
+
+      const imported = migrateLegacyZipSong(songData, uid('song'), restoredTitle)
+      const oldToNewPageId = new Map<string, string>()
+      const restoredPages: ScorePage[] = []
+
+      const coverPath = Object.keys(files).find((name) => name.startsWith('cover/cover.'))
+      if (coverPath) {
+        imported.coverBlobId = uid('cover')
+        const coverBytes = new Uint8Array(files[coverPath].byteLength)
+        coverBytes.set(files[coverPath])
+        await blobStore.saveBlob(
+          imported.coverBlobId,
+          new File([coverBytes], coverPath.endsWith('.png') ? 'cover.png' : 'cover.jpg', {
+            type: coverPath.endsWith('.png') ? 'image/png' : 'image/jpeg',
+          }),
+        )
+      } else {
+        imported.coverBlobId = null
+      }
+
+      for (let i = 0; i < imported.pages.length; i += 1) {
+        const source = imported.pages[i]
+        const newPageId = uid('page')
+        oldToNewPageId.set(source.id, newPageId)
+        const page: ScorePage = { ...source, id: newPageId }
+        const prefix = `pages/${String(i + 1).padStart(3, '0')}-`
+        const path = Object.keys(files).find((name) => name.startsWith(prefix))
+        if (path) {
+          page.blobId = uid('blob')
+          const mime = page.type === 'image'
+            ? `image/${page.name.toLowerCase().endsWith('.png') ? 'png' : 'jpeg'}`
+            : page.type === 'pdf'
+              ? 'application/pdf'
+              : 'application/octet-stream'
+          const pageBytes = new Uint8Array(files[path].byteLength)
+          pageBytes.set(files[path])
+          await blobStore.saveBlob(page.blobId, new File([pageBytes], page.name, { type: mime }))
+        } else if (page.type !== 'alphatex') {
+          page.blobId = null
+        }
+        restoredPages.push(page)
+      }
+
+      const remapPageId = (anchor: RelativeAnchor | null): RelativeAnchor | null => {
+        if (!anchor) return null
+        return { ...anchor, pageId: oldToNewPageId.get(anchor.pageId) || restoredPages[0]?.id || anchor.pageId }
+      }
+      imported.pages = restoredPages
+      imported.lastPageId = imported.lastPageId ? (oldToNewPageId.get(imported.lastPageId) || restoredPages[0]?.id || null) : (restoredPages[0]?.id || null)
+      imported.lastAnchor = remapPageId(imported.lastAnchor)
+      imported.markers = imported.markers.map((m) => ({ ...m, anchor: remapPageId(m.anchor)! }))
+      imported.segments = imported.segments.map((s) => ({ ...s, anchor: remapPageId(s.anchor)! }))
+      if (imported.resume) imported.resume = { ...imported.resume, anchor: remapPageId(imported.resume.anchor)! }
+
+      state.songs = [imported, ...state.songs]
+      setSong(imported)
+      closeLibrary()
+      await renderSong(imported, true)
+
+      const missing = Array.isArray(manifest.missingPages)
+        ? manifest.missingPages.length
+        : imported.pages.filter((p) => p.type !== 'alphatex' && !p.blobId).length
+      const coverMissing = Boolean(manifest.coverMissing && !imported.coverBlobId)
+      const warnings: string[] = []
+      if (missing) warnings.push(`${missing} 页文件缺失`)
+      if (coverMissing) warnings.push('封面文件缺失')
+      setStatus(`备份已恢复为《${imported.title}》${warnings.length ? `，${warnings.join('、')}` : ''}`, warnings.length > 0)
+    } catch (error) {
+      setStatus(`备份恢复失败：${error instanceof Error ? error.message : String(error)}`, true)
+    }
+  }
+
+  function setImmersive(enabled: boolean): void {
+    state.immersive = enabled
+    document.documentElement.classList.toggle('immersive-mode', enabled)
+    els.exitImmersiveBtn.hidden = !enabled
+    els.immersive.innerHTML = enabled ? `${ICONS.exitFullscreen}<span>退出沉浸</span>` : `${ICONS.fullscreen}<span>沉浸模式</span>`
+    scheduleAnchorRestoreOnResize()
+  }
+
+  function openLibrary(): void {
+    closeNotes()
+    renderLibrary()
+    els.library.classList.add('open')
+    els.library.setAttribute('aria-hidden', 'false')
+    els.scrim.hidden = false
+  }
+
+  function closeLibrary(): void {
+    els.library.classList.remove('open')
+    els.library.setAttribute('aria-hidden', 'true')
+    if (!els.noteDrawer.classList.contains('open')) els.scrim.hidden = true
+  }
+
+  function openNotes(): void {
+    closeLibrary()
+    renderMarkerListInDrawer()
+    els.noteDrawer.classList.add('open')
+    els.noteDrawer.setAttribute('aria-hidden', 'false')
+    els.scrim.hidden = false
+  }
+
+  function closeNotes(): void {
+    els.noteDrawer.classList.remove('open')
+    els.noteDrawer.setAttribute('aria-hidden', 'true')
+    if (!els.library.classList.contains('open')) els.scrim.hidden = true
+  }
+
+  function openNewSong(): void {
+    closeLibrary()
+    state.songModalMode = 'create'
+    els.songModalTitle.textContent = '新建曲子'
+    els.songModalHint.textContent = '新曲目会先带一份可直接查看的六线谱模板，之后可以继续添加多张谱页。'
+    els.newSongModal.hidden = false
+    els.newSongName.value = ''
+    requestAnimationFrame(() => els.newSongName.focus())
+  }
+
+  function openRenameSong(): void {
+    const song = currentSong()
+    state.songModalMode = 'rename'
+    els.songModalTitle.textContent = '重命名曲目'
+    els.songModalHint.textContent = '只修改曲目名称，谱页、标记和笔记会保留。'
+    els.newSongName.value = song.title
+    els.newSongModal.hidden = false
+    requestAnimationFrame(() => { els.newSongName.focus(); els.newSongName.select() })
+  }
+
+  function openRenamePage(pageId: string): void {
+    const page = currentSong().pages.find((item) => item.id === pageId)
+    if (!page) return
+    state.songModalMode = 'rename-page'
+    state.renamePageId = pageId
+    els.songModalTitle.textContent = '重命名谱页'
+    els.songModalHint.textContent = '给这张谱页起一个容易记住的名字。'
+    els.newSongName.value = page.name || ''
+    els.newSongModal.hidden = false
+    requestAnimationFrame(() => { els.newSongName.focus(); els.newSongName.select() })
+  }
+
+  function closeNewSong(): void {
+    els.newSongModal.hidden = true
+  }
+
+  async function createNewSong(): Promise<void> {
+    const title = els.newSongName.value.trim() || '我的新曲子'
+    if (state.songModalMode === 'rename-page') {
+      const page = currentSong().pages.find((item) => item.id === state.renamePageId)
+      if (page) page.name = title
+      currentSong().updatedAt = Date.now()
+      saveSongs()
+      closeNewSong()
+      renderLibrary()
+      setStatus('谱页已重命名')
+      state.songModalMode = 'create'
+      state.renamePageId = null
+      return
+    }
+    if (state.songModalMode === 'rename') {
+      const song = currentSong()
+      song.title = title
+      song.updatedAt = Date.now()
+      saveSongs()
+      setTitle(title)
+      closeNewSong()
+      renderLibrary()
+      setStatus('曲目已重命名')
+      state.songModalMode = 'create'
+      return
+    }
+    const text = DEFAULT_TEX.replace("\\title 'Californian Evening'", `\\title '${title.replace(/'/g, "\\'")}'`)
+    const page: ScorePage = { id: uid('page'), type: 'alphatex', name: '默认六线谱', blobId: uid('blob'), text }
+    await blobStore.saveBlob(page.blobId!, new File([text], `${title}.atex`, { type: 'text/x-alphatex' }))
+    const now = Date.now()
+    const song: SongDocument = {
+      schemaVersion: SCHEMA_VERSION,
+      id: uid('song'),
+      title,
+      author: '',
+      tuning: 'Standard',
+      capo: 0,
+      defaultBpm: 90,
+      favorite: false,
+      imageScale: 1,
+      note: '',
+      coverBlobId: null,
+      lastPageId: page.id,
+      lastPdfPageNum: undefined,
+      lastScrollTop: 0,
+      lastAnchor: { songId: '', pageId: page.id, relY: 0, relX: 0.5 },
+      markers: [],
+      segments: [],
+      resume: null,
+      createdAt: now,
+      updatedAt: now,
+      lastOpenedAt: now,
+      pages: [page],
+    }
+    song.lastAnchor!.songId = song.id
+    state.songs = [song, ...state.songs]
+    setSong(song)
+    closeNewSong()
+    await renderSong(song, true)
+    setStatus(`曲目《${title}》已创建`)
+    state.songModalMode = 'create'
+  }
+
+  function saveNote(): void {
+    const song = currentSong()
+    song.note = els.noteEditor.value
+    song.updatedAt = Date.now()
+    saveSongs()
+    els.noteSaved.textContent = '已保存'
+    window.clearTimeout(state.noteSaveTimer)
+    state.noteSaveTimer = window.setTimeout(() => { els.noteSaved.textContent = '自动保存' }, 900)
+  }
+
+  function setBpm(value: number): void {
+    state.bpm = Math.max(40, Math.min(220, value))
+    const song = currentSong()
+    song.defaultBpm = state.bpm
+    song.updatedAt = Date.now()
+    els.bpm.textContent = `${state.bpm} BPM`
+    saveSongs()
+    if (state.api) state.api.playbackSpeed = state.bpm / 90
+  }
+
+  function syncOrientationClass(): void {
+    const landscape = window.innerWidth > window.innerHeight && window.innerHeight < 580
+    document.documentElement.classList.toggle('landscape-mode', landscape)
+  }
+
+  function scheduleAnchorRestoreOnResize(): void {
+    syncOrientationClass()
+    const anchorToHold = state.activeAnchor || currentSong().lastAnchor || currentSong().resume?.anchor
+    if (!anchorToHold) return
+    state.isRestoringAnchor = true
+    window.clearTimeout(state.resizeRestoreTimer)
+    state.resizeRestoreTimer = window.setTimeout(() => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          restoreAnchorNow(anchorToHold)
+        })
+      })
+    }, 45)
+  }
+
+  function handleScroll(): void {
+    if (state.isRestoringAnchor) return
+    const curW = els.scroll.clientWidth
+    const curH = els.scroll.clientHeight
+    if (state.lastViewportW > 0 && state.lastViewportH > 0 && (Math.abs(curW - state.lastViewportW) > 4 || Math.abs(curH - state.lastViewportH) > 4)) {
+      scheduleAnchorRestoreOnResize()
+      return
+    }
+    state.lastViewportW = curW
+    state.lastViewportH = curH
+    captureAndRecordCurrentAnchor(false)
+  }
+
+  function handleLandscapeSwipe(event: TouchEvent): void {
+    if (!document.documentElement.classList.contains('landscape-mode') || !state.swipeStart || !event.changedTouches?.[0]) return
+    const touch = event.changedTouches[0]
+    const dx = touch.clientX - state.swipeStart.x
+    const dy = touch.clientY - state.swipeStart.y
+    state.swipeStart = null
+    if (Math.abs(dx) < 48 || Math.abs(dx) <= Math.abs(dy)) return
+    stepPage(dx < 0 ? 1 : -1)
+  }
+
+  // Event bindings
+  q('#importButton').addEventListener('click', () => { state.reimportPageId = null; els.file.click() })
+  q('#landscapeImportBtn').addEventListener('click', () => { state.reimportPageId = null; els.file.click() })
+  els.file.addEventListener('change', async (event) => {
+    const input = event.target as HTMLInputElement
+    const files = Array.from(input.files || [])
+    input.value = ''
+    if (!files.length) return
+    if (state.reimportPageId) { await replaceMissingPage(files[0]); return }
+    openImportPreview(files)
+  })
+  q('#libraryButton').addEventListener('click', openLibrary)
+  q('#landscapeLibraryBtn').addEventListener('click', openLibrary)
+  q('#closeLibrary').addEventListener('click', closeLibrary)
+  q('#newSongButton').addEventListener('click', openNewSong)
+  els.librarySearch.addEventListener('input', () => { state.libraryQuery = els.librarySearch.value; renderLibrary() })
+  els.library.querySelectorAll<HTMLButtonElement>('[data-library-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.libraryFilter = (btn.dataset.libraryFilter as 'all' | 'recent' | 'favorite') || 'all'
+      renderLibrary()
+    })
+  })
+  els.themeToggle.addEventListener('click', () => {
+    const next = VALID_THEMES[(VALID_THEMES.indexOf(state.theme) + 1) % VALID_THEMES.length]
+    applyTheme(next)
+    els.themeToggleLabel.textContent = `主题：${THEME_LABELS[next]}`
+    setStatus(`已切换为${THEME_LABELS[next]}`)
+  })
+  els.immersive.addEventListener('click', () => { closeLibrary(); setImmersive(!state.immersive) })
+  els.exitImmersiveBtn.addEventListener('click', () => setImmersive(false))
+  els.wakeLock.addEventListener('click', () => { void toggleWakeLock() })
+  els.renameSong.addEventListener('click', openRenameSong)
+  els.changeCover.addEventListener('click', () => els.coverFile.click())
+  els.clearCover.addEventListener('click', () => { void clearCover() })
+  els.coverFile.addEventListener('change', (e) => {
+    const input = e.target as HTMLInputElement
+    const f = input.files?.[0]
+    input.value = ''
+    if (f) void changeCover(f)
+  })
+  els.deleteSong.addEventListener('click', deleteCurrentSong)
+  els.exportZip.addEventListener('click', () => { void exportZip() })
+  els.importZip.addEventListener('click', () => els.zipFile.click())
+  els.zipFile.addEventListener('change', (e) => {
+    const input = e.target as HTMLInputElement
+    const f = input.files?.[0]
+    input.value = ''
+    if (f) void importZipFile(f)
+  })
+  els.recentDelete.addEventListener('click', () => {
+    els.trashPanel.hidden = !els.trashPanel.hidden
+    if (!els.trashPanel.hidden) renderTrash()
+  })
+
+  q('#cancelNewSong').addEventListener('click', closeNewSong)
+  q('#cancelNewSongBottom').addEventListener('click', closeNewSong)
+  q('#createNewSong').addEventListener('click', () => { void createNewSong() })
+  els.newSongName.addEventListener('keydown', (e) => { if (e.key === 'Enter') void createNewSong() })
+
+  q('#cancelImport').addEventListener('click', closeImportPreview)
+  q('#importIntoCurrent').addEventListener('click', async () => {
+    const files = state.pendingFiles.slice()
+    closeImportPreview()
+    await addFilesToCurrentSong(files)
+  })
+  q('#importAsNew').addEventListener('click', () => { void createSongFromPendingFiles() })
+
+  els.addMarkerButton.addEventListener('click', () => openMarkerModal())
+  q('#addMarkerFromDrawer').addEventListener('click', () => { closeNotes(); openMarkerModal() })
+  q('#cancelMarkerModal').addEventListener('click', closeMarkerModal)
+  q('#cancelMarkerBottom').addEventListener('click', closeMarkerModal)
+  els.saveMarkerButton.addEventListener('click', () => {
+    addMarkerAtCurrentSpot(els.markerNoteInput.value, Number(els.markerBpmInput.value))
+    closeMarkerModal()
+  })
+
+  const jumpToResume = () => {
+    const resume = currentSong().resume
+    if (!resume) return
+    restoreAnchorNow(resume.anchor)
+    if (resume.markerId) pulseMarker(resume.markerId)
+    setStatus('已回到续练标记位置')
+  }
+  els.resumeBtn.addEventListener('click', jumpToResume)
+  els.landscapeResumeBtn.addEventListener('click', jumpToResume)
+
+  els.noteFab.addEventListener('click', openNotes)
+  q('#closeNoteDrawer').addEventListener('click', closeNotes)
+  els.scrim.addEventListener('click', () => { closeLibrary(); closeNotes() })
+  q('#restorePositionButton').addEventListener('click', () => {
+    const song = currentSong()
+    restoreAnchorNow(song.resume?.anchor || song.lastAnchor)
+    closeNotes()
+  })
+
+  els.prevPage.addEventListener('click', () => stepPage(-1))
+  els.nextPage.addEventListener('click', () => stepPage(1))
+  els.play.addEventListener('click', () => state.api?.playPause())
+  q('#bpmDown').addEventListener('click', () => setBpm(state.bpm - 5))
+  q('#bpmUp').addEventListener('click', () => setBpm(state.bpm + 5))
+
+  els.scroll.addEventListener('scroll', handleScroll, { passive: true })
+  els.scroll.addEventListener('touchstart', (e) => {
+    if (document.documentElement.classList.contains('landscape-mode') && e.touches?.[0]) {
+      state.swipeStart = { x: e.touches[0].clientX, y: e.touches[0].clientY }
+    }
+  }, { passive: true })
+  els.scroll.addEventListener('touchend', handleLandscapeSwipe, { passive: true })
+  els.noteEditor.addEventListener('input', saveNote)
+
+  for (const field of [els.author, els.tuning, els.capo, els.defaultBpm]) {
+    field.addEventListener('input', () => {
+      const song = currentSong()
+      song.author = els.author.value
+      song.tuning = els.tuning.value
+      song.capo = Math.max(0, Math.min(24, Number(els.capo.value) || 0))
+      song.defaultBpm = Math.max(40, Math.min(240, Number(els.defaultBpm.value) || 90))
+      song.updatedAt = Date.now()
+      saveSongs()
+    })
+  }
+
+  let resizeObserver: ResizeObserver | null = null
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => {
+      const w = els.scroll.clientWidth
+      const h = els.scroll.clientHeight
+      if (state.lastViewportW > 0 && (Math.abs(w - state.lastViewportW) > 4 || Math.abs(h - state.lastViewportH) > 4)) {
+        scheduleAnchorRestoreOnResize()
+      }
+    })
+    resizeObserver.observe(els.scroll)
+  }
+
+  const onWindowResize = () => scheduleAnchorRestoreOnResize()
+  window.addEventListener('resize', onWindowResize)
+
+  const onAndroidExportResult = (event: Event) => {
+    const detail = (event as CustomEvent<{ status?: string; message?: string }>).detail || {}
+    if (detail.status === 'saved') setStatus('曲目备份已保存到所选位置')
+    else if (detail.status === 'cancelled') setStatus('已取消备份导出')
+    else setStatus(`备份保存失败：${detail.message || '未知错误'}`, true)
+  }
+  window.addEventListener('android-export-result', onAndroidExportResult)
+
+  const openIncomingAndroidFile = () => {
+    const bridge = window.JuitarAndroid
+    if (!bridge?.incomingCount || bridge.incomingCount() < 1) return
+    try {
+      const files: File[] = []
+      for (let i = 0; i < bridge.incomingCount(); i += 1) {
+        const base64 = bridge.incomingBase64At?.(i) || ''
+        const raw = atob(base64)
+        const bytes = new Uint8Array(raw.length)
+        for (let j = 0; j < raw.length; j += 1) bytes[j] = raw.charCodeAt(j)
+        files.push(new File([bytes], bridge.incomingNameAt?.(i) || 'imported-score', { type: bridge.incomingMimeAt?.(i) || 'application/octet-stream' }))
+      }
+      bridge.consumeIncomingFile?.()
+      openImportPreview(files)
+    } catch (error) {
+      setStatus(`无法打开系统分享的文件：${error instanceof Error ? error.message : String(error)}`, true)
+    }
+  }
+  window.addEventListener('android-incoming-file', openIncomingAndroidFile)
+
+  window.handleAndroidBack = () => {
+    if (!els.markerModal.hidden) { closeMarkerModal(); return true }
+    if (!els.importModal.hidden) { closeImportPreview(); return true }
+    if (!els.newSongModal.hidden) { closeNewSong(); return true }
+    if (els.noteDrawer.classList.contains('open')) { closeNotes(); return true }
+    if (els.library.classList.contains('open')) { closeLibrary(); return true }
+    if (state.immersive) { setImmersive(false); return true }
+    return false
+  }
+
+  syncOrientationClass()
+  saveSongs()
+  renderLibrary()
+  setSong(currentSong())
+  void cleanupExpiredTrashAndOrphans()
+  void renderSong(currentSong()).then(hideBootFallback).catch(hideBootFallback)
+  window.setTimeout(openIncomingAndroidFile, 300)
+
+  const handle: WorkspaceHandle = {
+    getState: () => ({
+      currentSongId: state.currentSongId,
+      currentUnitKey: state.currentUnitKey,
+      activeAnchor: state.activeAnchor ? { ...state.activeAnchor } : null,
+      logicalUnits: [...state.logicalUnits],
+      songs: state.songs,
+      theme: state.theme,
+    }),
+    renderCurrentSong: () => renderSong(currentSong()),
+    restoreAnchorNow,
+    addMarkerAtCurrentSpot,
+    destroy: () => {
+      epochGuard.flushCleanups()
+      destroyApi()
+      revokeObjectUrls()
+      revokeThumbnailUrls()
+      resizeObserver?.disconnect()
+      window.removeEventListener('resize', onWindowResize)
+      window.removeEventListener('android-export-result', onAndroidExportResult)
+      window.removeEventListener('android-incoming-file', openIncomingAndroidFile)
+    },
+  }
+  window.__juitarWorkspace = handle
+  return handle
+}
