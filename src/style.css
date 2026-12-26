@@ -959,14 +959,15 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .trash-item strong { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .trash-item button { padding: 4px 8px; border-radius: 6px; background: var(--accent); color: var(--accent-ink); font-size: 11px; }
 
-/* Note & Marker Drawer */
+/* Note & Marker Drawer (adjustResize / IME safe) */
 .note-drawer {
   position: fixed;
   z-index: 50;
   right: 0;
   bottom: 0;
   left: 0;
-  max-height: 68vh;
+  max-height: min(68vh, calc(100dvh - 48px));
+  overflow: auto;
   display: flex;
   flex-direction: column;
   padding: 8px 14px max(14px, env(safe-area-inset-bottom));

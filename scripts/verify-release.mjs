@@ -74,6 +74,8 @@ const runtimeMarkers = [
   ['翻页预备跑道', 'pageTurnRunway'],
   ['真实播放慢练面板', 'practicePanel'],
   ['真实小节循环控制', 'loopToggleBtn'],
+  ['备份安全哈希校验', 'fileHashes'],
+  ['存储配额回滚保护', '存储空间不足'],
   ['封面备份恢复', 'coverBlobId'],
   ['封面缺失提示', 'coverMissing'],
   ['离线 alphaTab 路径', 'alphatab/alphaTab.min.js'],

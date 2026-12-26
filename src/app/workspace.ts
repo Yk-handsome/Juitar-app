@@ -14,7 +14,7 @@ import {
   type ThemeMode,
   type TrashEntry,
 } from '../domain/model'
-import { migrateLegacyZipSong, migrateLibraryFromStorage } from '../domain/migrations'
+import { migrateLibraryFromStorage } from '../domain/migrations'
 import {
   buildLogicalPageIndex,
   countSongLogicalPages,
@@ -59,6 +59,17 @@ import {
   resolveNextDayResumeContext,
   savePracticeSegment,
 } from '../services/practiceSegmentService'
+import {
+  buildSongBackupArchive,
+  computeBytesSha256,
+  restoreSongFromBackupArchive,
+} from '../services/backupService'
+import {
+  applySongEditById,
+  canSafelyDeleteBlob,
+  collectReferencedBlobIds,
+  safePersistSnapshot,
+} from '../services/consistencyService'
 import { EpochGuard, type EpochToken } from '../services/epochGuard'
 import { createIndexedDbBlobStore, type BlobStoreAdapter } from '../services/blobStore'
 import { ICONS } from '../ui/icons'
@@ -79,6 +90,7 @@ export interface PdfJsLike {
 
 interface JuitarAndroidBridge {
   setKeepScreenOn?(enabled: boolean): void
+  isKeepScreenOn?(): boolean
   incomingCount?(): number
   incomingBase64At?(index: number): string
   incomingNameAt?(index: number): string
@@ -133,6 +145,9 @@ export interface WorkspaceHandle {
   setImmersive: (enabled: boolean) => void
   setPracticePanelOpen: (open: boolean) => void
   switchPlaybackTarget: (pageId: string) => Promise<boolean>
+  exportCurrentSongBytes: () => Promise<{ fileName: string; zippedBytes: Uint8Array; fileHashes: Record<string, string> }>
+  importBackupBytes: (zipBytes: Uint8Array) => Promise<{ songId: string; missingPagesCount: number; hashesMatched: boolean }>
+  getSongBlobHashes: (songId?: string) => Promise<Record<string, string>>
   destroy: () => void
 }
 
@@ -670,12 +685,13 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     return state.songs.find((song) => song.id === state.currentSongId) || state.songs[0]
   }
 
-  function saveSongs(): void {
-    storage.setItem(STORAGE_KEYS.songs, JSON.stringify(state.songs))
-    storage.setItem(STORAGE_KEYS.currentSong, state.currentSongId)
-    storage.setItem(STORAGE_KEYS.trash, JSON.stringify(state.trash))
-    storage.setItem(STORAGE_KEYS.dataVersion, '3')
-    storage.setItem(STORAGE_KEYS.schemaVersion, String(SCHEMA_VERSION))
+  function saveSongs(): boolean {
+    const res = safePersistSnapshot(storage, state.songs, state.currentSongId, state.trash)
+    if (!res.ok) {
+      setStatus(res.error || '存储空间不足，已回滚本次保存', true)
+      return false
+    }
+    return true
   }
 
   function setStatus(text: string, error = false): void {
@@ -1918,29 +1934,11 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   }
 
   function isBlobReferencedElsewhere(blobId: string, skipSongId: string | null = null): boolean {
-    for (const song of state.songs) {
-      if (song.id !== skipSongId && song.coverBlobId === blobId) return true
-      if (song.pages.some((p) => p.blobId === blobId)) return true
-    }
-    for (const entry of state.trash) {
-      if (entry.kind === 'song' && entry.song?.coverBlobId === blobId) return true
-      const pages = entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])
-      if (pages.some((p) => p?.blobId === blobId)) return true
-    }
-    return false
+    return !canSafelyDeleteBlob(blobId, state.songs, state.trash, { skipSongId })
   }
 
   async function cleanupExpiredTrashAndOrphans(): Promise<void> {
-    const referenced = new Set<string>()
-    for (const song of state.songs) {
-      if (song.coverBlobId) referenced.add(song.coverBlobId)
-      for (const p of song.pages) if (p.blobId) referenced.add(p.blobId)
-    }
-    for (const entry of state.trash) {
-      if (entry.kind === 'song' && entry.song?.coverBlobId) referenced.add(entry.song.coverBlobId)
-      const pages = entry.kind === 'page' ? [entry.page] : (entry.song?.pages || [])
-      for (const p of pages) if (p?.blobId) referenced.add(p.blobId)
-    }
+    const referenced = collectReferencedBlobIds(state.songs, state.trash)
     await blobStore.cleanupOrphanBlobs(referenced)
   }
 
@@ -2351,114 +2349,56 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     await ensureExternalLibs()
     const song = currentSong()
     if (!window.fflate?.zipSync) { setStatus('备份组件未加载', true); return }
-    const missingPages: string[] = []
-    const files: Record<string, Uint8Array> = {
-      'song.json': new TextEncoder().encode(JSON.stringify(song, null, 2)),
-      'notes.txt': new TextEncoder().encode(song.note || ''),
-    }
-    const cover = song.coverBlobId ? await blobStore.readBlob(song.coverBlobId) : null
-    if (cover) files[`cover/cover${cover.type === 'image/png' ? '.png' : '.jpg'}`] = new Uint8Array(await cover.arrayBuffer())
-    for (let i = 0; i < song.pages.length; i += 1) {
-      const page = song.pages[i]
-      const blob = page.blobId ? await blobStore.readBlob(page.blobId) : null
-      if (blob) files[`pages/${String(i + 1).padStart(3, '0')}-${page.name.replace(/[\\/]/g, '_')}`] = new Uint8Array(await blob.arrayBuffer())
-      else if (page.type !== 'alphatex') missingPages.push(page.name || `第 ${i + 1} 页`)
-    }
-    files['manifest.json'] = new TextEncoder().encode(JSON.stringify({
-      app: 'Juitar',
-      schemaVersion: SCHEMA_VERSION,
-      exportedAt: new Date().toISOString(),
-      pageCount: song.pages.length,
-      missingPages,
-      coverMissing: Boolean(song.coverBlobId && !cover),
-    }, null, 2))
-    const zipped = window.fflate.zipSync(files, { level: 6 })
-    const fileName = `${song.title}-备份.zip`
+    const built = await buildSongBackupArchive(song, blobStore, window.fflate)
 
     if (window.JuitarAndroid?.exportFile) {
-      const started = window.JuitarAndroid.exportFile(fileName, 'application/zip', bytesToBase64(zipped))
+      const started = window.JuitarAndroid.exportFile(built.fileName, 'application/zip', bytesToBase64(built.zippedBytes))
       if (started) { setStatus('请选择保存备份的位置…'); return }
     }
 
-    const blobBytes = new Uint8Array(zipped.byteLength)
-    blobBytes.set(zipped)
+    const blobBytes = new Uint8Array(built.zippedBytes.byteLength)
+    blobBytes.set(built.zippedBytes)
     const url = URL.createObjectURL(new Blob([blobBytes], { type: 'application/zip' }))
     const link = document.createElement('a')
     link.href = url
-    link.download = fileName
+    link.download = built.fileName
     link.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    setStatus(`曲目备份已导出${missingPages.length ? `，${missingPages.length} 页文件缺失` : ''}`, missingPages.length > 0)
+    setStatus(`曲目备份已导出${built.missingPages.length ? `，${built.missingPages.length} 页文件缺失` : ''}`, built.missingPages.length > 0)
+  }
+
+  async function importBackupBytesInternal(zipBytes: Uint8Array): Promise<{ songId: string; missingPagesCount: number; hashesMatched: boolean }> {
+    await ensureExternalLibs()
+    if (!window.fflate?.unzipSync) throw new Error('备份组件未加载')
+    const restored = await restoreSongFromBackupArchive(zipBytes, state.songs, blobStore, window.fflate)
+    const prevSongs = state.songs
+    const prevCurrent = state.currentSongId
+    state.songs = [restored.song, ...state.songs]
+    if (!saveSongs()) {
+      // Roll back in-memory list & blobs if localStorage hit quota
+      state.songs = prevSongs
+      state.currentSongId = prevCurrent
+      if (restored.song.coverBlobId) await blobStore.deleteBlob(restored.song.coverBlobId).catch(() => {})
+      for (const p of restored.song.pages) if (p.blobId) await blobStore.deleteBlob(p.blobId).catch(() => {})
+      throw new Error('存储空间不足，已回滚本次恢复')
+    }
+    setSong(restored.song)
+    closeLibrary()
+    await renderSong(restored.song, true)
+    const warnings: string[] = []
+    if (restored.missingPagesCount) warnings.push(`${restored.missingPagesCount} 页文件缺失`)
+    if (restored.coverMissing) warnings.push('封面文件缺失')
+    setStatus(`备份已恢复为《${restored.song.title}》${warnings.length ? `，${warnings.join('、')}` : ''}`, warnings.length > 0)
+    return {
+      songId: restored.song.id,
+      missingPagesCount: restored.missingPagesCount,
+      hashesMatched: restored.hashesMatched,
+    }
   }
 
   async function importZipFile(file: File): Promise<void> {
-    await ensureExternalLibs()
-    if (!window.fflate?.unzipSync) { setStatus('备份组件未加载', true); return }
     try {
-      const files = window.fflate.unzipSync(new Uint8Array(await file.arrayBuffer()))
-      const decoder = new TextDecoder()
-      if (!files['manifest.json'] || !files['song.json']) throw new Error('不是 Juitar 备份文件')
-      const manifest = JSON.parse(decoder.decode(files['manifest.json'])) as {
-        app?: string; schemaVersion?: number; pageCount?: number; missingPages?: string[]; coverMissing?: boolean
-      }
-      if (manifest.app !== 'Juitar' || Number(manifest.schemaVersion) > SCHEMA_VERSION) throw new Error('备份版本不兼容')
-      const songData = JSON.parse(decoder.decode(files['song.json'])) as { title?: string; pages?: ScorePage[] }
-      if (!songData.title || !Array.isArray(songData.pages)) throw new Error('备份曲目结构无效')
-      if (manifest.pageCount != null && Number(manifest.pageCount) !== songData.pages.length) throw new Error('备份谱页数量不一致，文件可能已损坏')
-
-      const baseTitle = `${songData.title}（恢复）`
-      let restoredTitle = baseTitle
-      let suffix = 2
-      while (state.songs.some((s) => s.title === restoredTitle)) restoredTitle = `${baseTitle} ${suffix++}`
-
-      const imported = migrateLegacyZipSong(songData, uid('song'), restoredTitle)
-      const oldToNewPageId = new Map<string, string>()
-      const restoredPages: ScorePage[] = []
-
-      const coverPath = Object.keys(files).find((name) => name.startsWith('cover/cover.'))
-      if (coverPath) {
-        imported.coverBlobId = uid('cover')
-        const coverBytes = new Uint8Array(files[coverPath].byteLength)
-        coverBytes.set(files[coverPath])
-        await blobStore.saveBlob(imported.coverBlobId, new File([coverBytes], coverPath.endsWith('.png') ? 'cover.png' : 'cover.jpg', { type: coverPath.endsWith('.png') ? 'image/png' : 'image/jpeg' }))
-      } else imported.coverBlobId = null
-
-      for (let i = 0; i < imported.pages.length; i += 1) {
-        const source = imported.pages[i]
-        const newPageId = uid('page')
-        oldToNewPageId.set(source.id, newPageId)
-        const page: ScorePage = { ...source, id: newPageId }
-        const prefix = `pages/${String(i + 1).padStart(3, '0')}-`
-        const path = Object.keys(files).find((name) => name.startsWith(prefix))
-        if (path) {
-          page.blobId = uid('blob')
-          const mime = page.type === 'image' ? `image/${page.name.toLowerCase().endsWith('.png') ? 'png' : 'jpeg'}` : page.type === 'pdf' ? 'application/pdf' : 'application/octet-stream'
-          const pageBytes = new Uint8Array(files[path].byteLength)
-          pageBytes.set(files[path])
-          await blobStore.saveBlob(page.blobId, new File([pageBytes], page.name, { type: mime }))
-        } else if (page.type !== 'alphatex') page.blobId = null
-        restoredPages.push(page)
-      }
-
-      const remapPageId = (anchor: RelativeAnchor | null): RelativeAnchor | null =>
-        anchor ? { ...anchor, pageId: oldToNewPageId.get(anchor.pageId) || restoredPages[0]?.id || anchor.pageId } : null
-      imported.pages = restoredPages
-      imported.lastPageId = imported.lastPageId ? (oldToNewPageId.get(imported.lastPageId) || restoredPages[0]?.id || null) : (restoredPages[0]?.id || null)
-      imported.lastAnchor = remapPageId(imported.lastAnchor)
-      imported.markers = imported.markers.map((m) => ({ ...m, anchor: remapPageId(m.anchor)! }))
-      imported.segments = imported.segments.map((s) => ({ ...s, anchor: remapPageId(s.anchor)! }))
-      if (imported.resume) imported.resume = { ...imported.resume, anchor: remapPageId(imported.resume.anchor)! }
-
-      state.songs = [imported, ...state.songs]
-      setSong(imported)
-      closeLibrary()
-      await renderSong(imported, true)
-      const missing = Array.isArray(manifest.missingPages) ? manifest.missingPages.length : imported.pages.filter((p) => p.type !== 'alphatex' && !p.blobId).length
-      const coverMissing = Boolean(manifest.coverMissing && !imported.coverBlobId)
-      const warnings: string[] = []
-      if (missing) warnings.push(`${missing} 页文件缺失`)
-      if (coverMissing) warnings.push('封面文件缺失')
-      setStatus(`备份已恢复为《${imported.title}》${warnings.length ? `，${warnings.join('、')}` : ''}`, warnings.length > 0)
+      await importBackupBytesInternal(new Uint8Array(await file.arrayBuffer()))
     } catch (error) {
       setStatus(`备份恢复失败：${error instanceof Error ? error.message : String(error)}`, true)
     }
@@ -2606,9 +2546,10 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   }
 
   function saveNote(): void {
-    const song = currentSong()
-    song.note = els.noteEditor.value
-    song.updatedAt = Date.now()
+    const targetSongId = state.currentSongId
+    applySongEditById(state.songs, targetSongId, (song) => {
+      song.note = els.noteEditor.value
+    })
     saveSongs()
     els.noteSaved.textContent = '已保存'
     window.clearTimeout(state.noteSaveTimer)
@@ -3022,6 +2963,29 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     setImmersive,
     setPracticePanelOpen,
     switchPlaybackTarget,
+    exportCurrentSongBytes: async () => {
+      await ensureExternalLibs()
+      if (!window.fflate?.zipSync) throw new Error('备份组件未加载')
+      const built = await buildSongBackupArchive(currentSong(), blobStore, window.fflate)
+      return { fileName: built.fileName, zippedBytes: built.zippedBytes, fileHashes: built.fileHashes }
+    },
+    importBackupBytes: (zipBytes: Uint8Array) => importBackupBytesInternal(zipBytes),
+    getSongBlobHashes: async (songId?: string) => {
+      const song = songId ? state.songs.find((s) => s.id === songId) : currentSong()
+      if (!song) return {}
+      const out: Record<string, string> = {}
+      if (song.coverBlobId) {
+        const b = await blobStore.readBlob(song.coverBlobId)
+        if (b) out.cover = await computeBytesSha256(new Uint8Array(await b.arrayBuffer()))
+      }
+      for (let i = 0; i < song.pages.length; i += 1) {
+        const p = song.pages[i]
+        const b = p.blobId ? await blobStore.readBlob(p.blobId) : null
+        if (b) out[`page-${i + 1}:${p.type}`] = await computeBytesSha256(new Uint8Array(await b.arrayBuffer()))
+        else if (p.type === 'alphatex' && p.text) out[`page-${i + 1}:alphatex`] = await computeBytesSha256(new TextEncoder().encode(p.text))
+      }
+      return out
+    },
     destroy: () => {
       autoScroll.destroy()
       epochGuard.flushCleanups()

@@ -3,13 +3,19 @@ package com.juitar.app;
 import android.app.Activity;
 import android.content.Intent;
 import android.database.Cursor;
+import android.graphics.Insets;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.util.Log;
+import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
@@ -22,6 +28,8 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -50,8 +58,34 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         WebView.setWebContentsDebuggingEnabled(true);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
-        getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        // Keep adjustResize working cleanly when soft keyboard expands (avoid FLAG_FULLSCREEN)
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            getWindow().setStatusBarColor(0xFFFFFDF8);
+            getWindow().setNavigationBarColor(0xFFFFFDF8);
+        }
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xFFFFFDF8);
         webView = new WebView(this);
+        root.addView(webView, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
+                return WindowInsets.CONSUMED;
+            }
+            view.setPadding(
+                insets.getSystemWindowInsetLeft(),
+                insets.getSystemWindowInsetTop(),
+                insets.getSystemWindowInsetRight(),
+                insets.getSystemWindowInsetBottom()
+            );
+            return insets.consumeSystemWindowInsets();
+        });
         webView.setWebViewClient(new WebViewClient() {
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 String host = request.getUrl().getHost();
@@ -103,41 +137,101 @@ public final class MainActivity extends Activity {
         settings.setMediaPlaybackRequiresUserGesture(false);
         webView.setBackgroundColor(0xFFFFFDF8);
         webView.loadUrl("https://appassets.androidplatform.net/assets/dist/index.html");
-        setContentView(webView);
+        setContentView(root);
+        root.post(() -> {
+            try {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    WindowInsetsController controller = getWindow().getInsetsController();
+                    if (controller != null) {
+                        controller.setSystemBarsAppearance(
+                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                        );
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    View decor = getWindow().getDecorView();
+                    decor.setSystemUiVisibility(decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+                }
+                root.requestApplyInsets();
+            } catch (Exception ignored) { }
+        });
     }
 
     private void prepareIncomingFile(Intent intent) {
-        Uri uri = intent == null ? null : intent.getData();
-        if (intent != null && (Intent.ACTION_SEND.equals(intent.getAction()) || Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction()))) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        if (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action)) {
             incomingBytes.clear(); incomingNames.clear(); incomingMimes.clear();
             if (intent.getClipData() != null && intent.getClipData().getItemCount() > 0) {
-                for (int i = 0; i < intent.getClipData().getItemCount(); i++) readIncomingUri(intent.getClipData().getItemAt(i).getUri());
-            } else if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
+                for (int i = 0; i < intent.getClipData().getItemCount(); i++) {
+                    Uri item = intent.getClipData().getItemAt(i).getUri();
+                    if (item != null) readIncomingUri(item);
+                }
+            } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
                 ArrayList<Uri> uris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-                if (uris != null) for (Uri item : uris) readIncomingUri(item);
+                if (uris != null) for (Uri item : uris) if (item != null) readIncomingUri(item);
             } else {
-                uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
                 if (uri != null) readIncomingUri(uri);
             }
             return;
         }
-        if (uri == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
-        incomingBytes.clear(); incomingNames.clear(); incomingMimes.clear(); readIncomingUri(uri);
+        Uri uri = intent.getData();
+        if (uri == null || !Intent.ACTION_VIEW.equals(action)) return;
+        incomingBytes.clear(); incomingNames.clear(); incomingMimes.clear();
+        readIncomingUri(uri);
+    }
+
+    private String inferMimeFromName(String name, String detected) {
+        if (detected != null && !detected.isEmpty() && !"application/octet-stream".equals(detected)) return detected;
+        String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".musicxml") || lower.endsWith(".xml")) return "application/xml";
+        if (lower.endsWith(".atex")) return "text/x-alphatex";
+        return "application/octet-stream";
     }
 
     private void readIncomingUri(Uri uri) {
         try {
-            InputStream input = getContentResolver().openInputStream(uri);
+            InputStream input = null;
+            try {
+                input = getContentResolver().openInputStream(uri);
+            } catch (Exception resolverErr) {
+                if ("file".equalsIgnoreCase(uri.getScheme()) && uri.getPath() != null) {
+                    input = new FileInputStream(new File(uri.getPath()));
+                } else {
+                    throw resolverErr;
+                }
+            }
             if (input == null) return;
             ByteArrayOutputStream buffer = new ByteArrayOutputStream();
             byte[] chunk = new byte[8192]; int count;
             while ((count = input.read(chunk)) != -1) buffer.write(chunk, 0, count);
-            input.close(); incomingBytes.add(buffer.toByteArray());
+            input.close();
+            incomingBytes.add(buffer.toByteArray());
+
             String name = null;
-            Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
-            if (cursor != null) { if (cursor.moveToFirst()) name = cursor.getString(0); cursor.close(); }
-            incomingNames.add(name == null || name.isEmpty() ? "imported-score" : name);
-            String mime = getContentResolver().getType(uri); incomingMimes.add(mime == null ? "application/octet-stream" : mime);
+            try {
+                Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+                if (cursor != null) {
+                    if (cursor.moveToFirst()) name = cursor.getString(0);
+                    cursor.close();
+                }
+            } catch (Exception ignored) { }
+            if (name == null || name.isEmpty()) {
+                String seg = uri.getLastPathSegment();
+                if (seg != null && !seg.isEmpty()) {
+                    int slash = seg.lastIndexOf('/');
+                    name = slash >= 0 ? seg.substring(slash + 1) : seg;
+                }
+            }
+            if (name == null || name.isEmpty()) name = "imported-score";
+            incomingNames.add(name);
+            String detectedMime = null;
+            try { detectedMime = getContentResolver().getType(uri); } catch (Exception ignored) { }
+            incomingMimes.add(inferMimeFromName(name, detectedMime));
             Log.i("JuitarWeb", "incoming=" + incomingNames.get(incomingNames.size() - 1) + " bytes=" + incomingBytes.get(incomingBytes.size() - 1).length);
         } catch (Exception error) { Log.e("JuitarWeb", "incoming file=" + error); }
     }
@@ -162,6 +256,9 @@ public final class MainActivity extends Activity {
                 if (enabled) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             });
+        }
+        @JavascriptInterface public boolean isKeepScreenOn() {
+            return (getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0;
         }
         @JavascriptInterface public int incomingCount() { return incomingBytes.size(); }
         @JavascriptInterface public String incomingBase64At(int index) { return index >= 0 && index < incomingBytes.size() ? Base64.encodeToString(incomingBytes.get(index), Base64.NO_WRAP) : ""; }
@@ -270,6 +367,7 @@ public final class MainActivity extends Activity {
             byte[] payload = pendingExportBytes;
             pendingExportBytes = null;
             if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                Log.i("JuitarWeb", "export cancelled");
                 dispatchExportResult("cancelled", "User cancelled export");
                 return;
             }
@@ -281,7 +379,7 @@ public final class MainActivity extends Activity {
                 if (out == null) throw new IOException("Cannot open destination URI");
                 out.write(payload);
                 out.flush();
-                Log.i("JuitarWeb", "export saved bytes=" + payload.length);
+                Log.i("JuitarWeb", "export saved bytes=" + payload.length + " uri=" + data.getData());
                 dispatchExportResult("saved", data.getData().toString());
             } catch (Exception error) {
                 Log.e("JuitarWeb", "export write=" + error);
