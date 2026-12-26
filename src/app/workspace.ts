@@ -46,25 +46,25 @@ import {
   type PdfRenderMetrics,
 } from '../services/pdfRenderManager'
 import { AutoScrollController, type AutoScrollSnapshot } from '../services/autoScrollService'
+import {
+  PlaybackCoordinator,
+  formatTempoSummary,
+  type AlphaTabPlayerApiLike,
+  type PlaybackSnapshot,
+  type TimelineBarEntry,
+} from '../services/playbackService'
+import {
+  deletePracticeSegment,
+  formatSegmentCapsuleText,
+  resolveNextDayResumeContext,
+  savePracticeSegment,
+} from '../services/practiceSegmentService'
 import { EpochGuard, type EpochToken } from '../services/epochGuard'
 import { createIndexedDbBlobStore, type BlobStoreAdapter } from '../services/blobStore'
 import { ICONS } from '../ui/icons'
 
-interface AlphaTabApiLike {
-  renderFinished: { on(fn: () => void): void }
-  error: { on(fn: (err: unknown) => void): void }
-  playerStateChanged: { on(fn: (ev: { state: number }) => void): void }
-  playerPositionChanged: { on(fn: (ev: { currentTick: number; endTick: number }) => void): void }
-  score?: { masterBars?: unknown[] }
-  playbackSpeed: number
-  playPause(): void
-  tex(source: string): void
-  load(data: Uint8Array): void
-  destroy?(): void
-}
-
 interface AlphaTabGlobal {
-  AlphaTabApi: new (host: HTMLElement, settings: Record<string, unknown>) => AlphaTabApiLike
+  AlphaTabApi: new (host: HTMLElement, settings: Record<string, unknown>) => AlphaTabPlayerApiLike
   synth: { PlayerState: { Playing: number } }
 }
 
@@ -121,6 +121,8 @@ export interface WorkspaceHandle {
     autoScroll: AutoScrollSnapshot
   }
   getPdfMetrics: () => PdfRenderMetrics | null
+  getPlaybackState: () => PlaybackSnapshot
+  getPlaybackTimeline: () => TimelineBarEntry[]
   renderCurrentSong: () => Promise<number>
   restoreAnchorNow: (anchor?: RelativeAnchor | null) => boolean
   addMarkerAtCurrentSpot: (note: string, bpm?: number) => PageMarker | null
@@ -129,6 +131,8 @@ export interface WorkspaceHandle {
   setZoomScale: (scale: number) => void
   setReadingMode: (mode: ReadingMode) => void
   setImmersive: (enabled: boolean) => void
+  setPracticePanelOpen: (open: boolean) => void
+  switchPlaybackTarget: (pageId: string) => Promise<boolean>
   destroy: () => void
 }
 
@@ -204,7 +208,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     logicalUnits: LogicalPageUnit[]
     currentUnitKey: string | null
     activeAnchor: RelativeAnchor | null
-    api: AlphaTabApiLike | null
+    staticVectorApis: Map<string, AlphaTabPlayerApiLike>
+    targetPlayablePageId: string | null
     pdfManagers: Map<string, PdfRenderManager>
     hasVector: boolean
     bpm: number
@@ -223,6 +228,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     keepAwakeManual: boolean
     immersive: boolean
     toolsOpen: boolean
+    practicePanelOpen: boolean
     swipeStart: { x: number; y: number } | null
     scrollSaveTimer: number
     pdfWindowTimer: number
@@ -242,7 +248,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     logicalUnits: [],
     currentUnitKey: null,
     activeAnchor: null,
-    api: null,
+    staticVectorApis: new Map(),
+    targetPlayablePageId: null,
     pdfManagers: new Map(),
     hasVector: false,
     bpm: 90,
@@ -261,6 +268,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     keepAwakeManual: false,
     immersive: false,
     toolsOpen: false,
+    practicePanelOpen: false,
     swipeStart: null,
     scrollSaveTimer: 0,
     pdfWindowTimer: 0,
@@ -359,6 +367,46 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         </div>
       </div>
 
+      <div class="practice-panel" id="practicePanel" hidden>
+        <div class="practice-row">
+          <span class="tempo-summary" id="tempoSummaryText">原速 90 BPM · 1.0× · 实际 90 BPM</span>
+          <div class="practice-inline-group">
+            <button type="button" class="tool-chip" data-speed-ratio="0.5">0.5×</button>
+            <button type="button" class="tool-chip" data-speed-ratio="0.75">0.75×</button>
+            <button type="button" class="tool-chip" data-speed-ratio="0.85">0.85×</button>
+            <button type="button" class="tool-chip tool-accent" id="resetTempoBtn">原速 1.0×</button>
+            <button type="button" class="tool-chip" id="stopPlaybackBtn">停止</button>
+          </div>
+        </div>
+        <div class="practice-row">
+          <div class="practice-inline-group">
+            <button type="button" class="tool-chip" id="prevBarBtn" aria-label="上一小节">‹ 小节</button>
+            <span class="bar-readout" id="barPositionText">小节 1 / 1</span>
+            <button type="button" class="tool-chip" id="nextBarBtn" aria-label="下一小节">小节 ›</button>
+          </div>
+          <div class="practice-inline-group">
+            <label class="loop-label">A<input id="loopStartInput" type="number" min="1" max="999" value="1" /></label>
+            <label class="loop-label">B<input id="loopEndInput" type="number" min="1" max="999" value="2" /></label>
+            <button type="button" class="tool-chip tool-accent" id="loopToggleBtn">A–B 循环</button>
+            <span class="loop-badge" id="loopCountBadge" hidden>0 遍</span>
+          </div>
+        </div>
+        <div class="practice-row">
+          <div class="practice-inline-group">
+            <button type="button" class="tool-chip" id="countInToggleBtn">预备拍：关</button>
+            <button type="button" class="tool-chip" id="metronomeToggleBtn">节拍器：关</button>
+            <button type="button" class="tool-chip" id="stepUpToggleBtn">逐轮提速：关</button>
+          </div>
+          <div class="practice-inline-group" id="playbackTargetBar" hidden></div>
+        </div>
+        <div class="track-controls-list" id="trackControlsList" hidden></div>
+        <div class="practice-row segment-save-row">
+          <input id="segmentNoteInput" type="text" maxlength="160" placeholder="写下本段指法提醒（下次冷启动直接续练）…" />
+          <button type="button" class="tool-chip tool-accent" id="saveSegmentBtn">保存续练片段</button>
+        </div>
+        <div class="saved-segments-list" id="savedSegmentsList" hidden></div>
+      </div>
+
       <footer class="stand-dock" id="standDock" aria-label="谱架底栏">
         <button type="button" class="dock-btn dock-landscape-only" id="landscapeLibraryBtn" aria-label="打开谱夹">${ICONS.library}</button>
         <div class="dock-nav" role="group" aria-label="翻页控制">
@@ -370,9 +418,9 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         <button type="button" class="dock-pill dock-landscape-only" id="landscapeResumeBtn" aria-label="回到续练标记" hidden>${ICONS.resume}<span>续练</span></button>
         <div class="dock-player" id="floatPlayer" hidden>
           <button type="button" class="dock-play-btn" id="playButton" aria-label="播放或暂停">${ICONS.play}</button>
-          <button type="button" class="dock-step-btn" id="bpmDown" aria-label="降低 BPM">-5</button>
-          <strong class="dock-bpm" id="bpmValue">90 BPM</strong>
-          <button type="button" class="dock-step-btn" id="bpmUp" aria-label="提高 BPM">+5</button>
+          <button type="button" class="dock-step-btn" id="bpmDown" aria-label="降低速度倍率">-5%</button>
+          <button type="button" class="dock-bpm" id="bpmValue" aria-label="打开循环与变速练习面板" aria-expanded="false">90 BPM</button>
+          <button type="button" class="dock-step-btn" id="bpmUp" aria-label="提高速度倍率">+5%</button>
         </div>
         <div class="dock-actions">
           <button type="button" class="dock-btn dock-accent-btn" id="addMarkerButton" aria-label="在当前位置添加标记">${ICONS.marker}<span>标记</span></button>
@@ -519,7 +567,27 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     resumeBar: q<HTMLElement>('#resumeCapsuleBar'),
     resumeBtn: q<HTMLButtonElement>('#resumeCapsuleBtn'),
     resumeText: q<HTMLElement>('#resumeCapsuleText'),
+    resumeCta: q<HTMLElement>('.resume-capsule-cta'),
     landscapeResumeBtn: q<HTMLButtonElement>('#landscapeResumeBtn'),
+    practicePanel: q<HTMLElement>('#practicePanel'),
+    tempoSummaryText: q<HTMLElement>('#tempoSummaryText'),
+    resetTempoBtn: q<HTMLButtonElement>('#resetTempoBtn'),
+    stopPlaybackBtn: q<HTMLButtonElement>('#stopPlaybackBtn'),
+    prevBarBtn: q<HTMLButtonElement>('#prevBarBtn'),
+    nextBarBtn: q<HTMLButtonElement>('#nextBarBtn'),
+    barPositionText: q<HTMLElement>('#barPositionText'),
+    loopStartInput: q<HTMLInputElement>('#loopStartInput'),
+    loopEndInput: q<HTMLInputElement>('#loopEndInput'),
+    loopToggleBtn: q<HTMLButtonElement>('#loopToggleBtn'),
+    loopCountBadge: q<HTMLElement>('#loopCountBadge'),
+    countInToggleBtn: q<HTMLButtonElement>('#countInToggleBtn'),
+    metronomeToggleBtn: q<HTMLButtonElement>('#metronomeToggleBtn'),
+    stepUpToggleBtn: q<HTMLButtonElement>('#stepUpToggleBtn'),
+    playbackTargetBar: q<HTMLElement>('#playbackTargetBar'),
+    trackControlsList: q<HTMLElement>('#trackControlsList'),
+    segmentNoteInput: q<HTMLInputElement>('#segmentNoteInput'),
+    saveSegmentBtn: q<HTMLButtonElement>('#saveSegmentBtn'),
+    savedSegmentsList: q<HTMLElement>('#savedSegmentsList'),
     autoScrollBanner: q<HTMLElement>('#autoScrollBanner'),
     autoScrollStatusText: q<HTMLElement>('#autoScrollStatusText'),
     asSpeedLabel: q<HTMLElement>('#asSpeedLabel'),
@@ -546,7 +614,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     coverFile: q<HTMLInputElement>('#coverInput'),
     player: q<HTMLElement>('#floatPlayer'),
     play: q<HTMLButtonElement>('#playButton'),
-    bpm: q<HTMLElement>('#bpmValue'),
+    bpm: q<HTMLButtonElement>('#bpmValue'),
     progress: q<HTMLElement>('#scoreProgress'),
     landscapePage: q<HTMLElement>('#landscapePage'),
     prevPage: q<HTMLButtonElement>('#prevPage'),
@@ -807,16 +875,198 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     state.thumbnailUrls = []
   }
 
-  function destroyApi(): void {
-    if (state.api && typeof state.api.destroy === 'function') {
-      try { state.api.destroy() } catch { /* ignore */ }
+  const playback = new PlaybackCoordinator({
+    playingStateValue: 1,
+    onSnapshotChange: (snap) => syncPlaybackUi(snap),
+    onBarChanged: (_barIndex, _barNum, pageId) => {
+      if (state.playing && pageId) {
+        const cursor = els.host.querySelector<HTMLElement>('.at-cursor-beat, .at-cursor-bar')
+        if (cursor) {
+          const sr = els.scroll.getBoundingClientRect()
+          const cr = cursor.getBoundingClientRect()
+          if (cr.top < sr.top + 36 || cr.bottom > sr.bottom - 36) {
+            cursor.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          }
+        }
+      }
+    },
+    onLoopCompleted: (cycle, snap) => {
+      setStatus(`A–B 循环完成第 ${cycle.cycleIndex} 遍（${snap.effectiveBpm} BPM）`)
+    },
+    onError: (msg) => setStatus(`谱面错误：${msg}`, true),
+  })
+
+  function setPracticePanelOpen(open: boolean): void {
+    state.practicePanelOpen = open
+    if (open) setToolsPanelOpen(false)
+    els.practicePanel.hidden = !open
+    els.bpm.setAttribute('aria-expanded', open ? 'true' : 'false')
+    els.bpm.classList.toggle('active', open)
+    if (open) renderSavedSegmentsList()
+  }
+
+  function syncPlaybackUi(snap: PlaybackSnapshot): void {
+    state.playing = snap.isPlaying
+    state.bpm = snap.effectiveBpm
+    els.play.classList.toggle('playing', snap.isPlaying)
+    els.play.innerHTML = snap.isPlaying ? ICONS.pause : ICONS.play
+    const ratioShort = `${snap.speedRatio.toFixed(2).replace(/\.00$/, '.0').replace(/(\.\d)0$/, '$1')}×`
+    els.bpm.textContent = `${snap.effectiveBpm} BPM · ${ratioShort}`
+    els.tempoSummaryText.textContent = formatTempoSummary(snap.originalBpm, snap.speedRatio, snap.sectionBpm)
+    els.barPositionText.textContent = `小节 ${snap.currentBarNumber} / ${snap.totalBars}`
+    els.loopStartInput.max = String(Math.max(1, snap.totalBars))
+    els.loopEndInput.max = String(Math.max(1, snap.totalBars))
+    if (snap.loopStartBar && document.activeElement !== els.loopStartInput) {
+      els.loopStartInput.value = String(snap.loopStartBar)
     }
-    state.api = null
+    if (snap.loopEndBar && document.activeElement !== els.loopEndInput) {
+      els.loopEndInput.value = String(snap.loopEndBar)
+    }
+    els.loopToggleBtn.classList.toggle('active', snap.loopEnabled)
+    els.loopToggleBtn.textContent = snap.loopEnabled
+      ? `循环中 ${snap.loopStartBar}–${snap.loopEndBar}`
+      : 'A–B 循环'
+    els.loopCountBadge.hidden = !snap.loopEnabled && snap.loopCompletedCount === 0
+    els.loopCountBadge.textContent = `已循环 ${snap.loopCompletedCount} 遍`
+
+    els.countInToggleBtn.classList.toggle('active', snap.countInEnabled)
+    els.countInToggleBtn.textContent = `预备拍：${snap.countInEnabled ? '开' : '关'}`
+    els.metronomeToggleBtn.classList.toggle('active', snap.metronomeEnabled)
+    els.metronomeToggleBtn.textContent = `节拍器：${snap.metronomeEnabled ? '开' : '关'}`
+    els.stepUpToggleBtn.classList.toggle('active', snap.stepUpEnabled)
+    els.stepUpToggleBtn.textContent = `逐轮提速：${snap.stepUpEnabled ? '+5%' : '关'}`
+
+    els.practicePanel.querySelectorAll<HTMLButtonElement>('[data-speed-ratio]').forEach((btn) => {
+      const val = Number(btn.dataset.speedRatio)
+      btn.classList.toggle('active', Math.abs(val - snap.speedRatio) < 0.015)
+    })
+
+    // Multi-track controls (only when >=2 tracks)
+    if (snap.tracks.length > 1) {
+      els.trackControlsList.hidden = false
+      els.trackControlsList.innerHTML = snap.tracks.map((t) => `
+        <div class="track-row">
+          <button type="button" class="track-name-btn ${t.visible ? 'active' : ''}" data-track-select="${t.index}">${escapeHtml(t.name)}</button>
+          <button type="button" class="track-mini-btn ${t.muted ? 'active' : ''}" data-track-mute="${t.index}" aria-label="静音 ${escapeHtml(t.name)}">M</button>
+          <button type="button" class="track-mini-btn ${t.solo ? 'active' : ''}" data-track-solo="${t.index}" aria-label="独奏 ${escapeHtml(t.name)}">S</button>
+        </div>
+      `).join('') + `<button type="button" class="track-mini-btn" data-track-all>全部音轨</button>`
+      els.trackControlsList.querySelectorAll<HTMLButtonElement>('[data-track-mute]').forEach((b) => {
+        b.addEventListener('click', () => playback.toggleTrackMute(Number(b.dataset.trackMute)))
+      })
+      els.trackControlsList.querySelectorAll<HTMLButtonElement>('[data-track-solo]').forEach((b) => {
+        b.addEventListener('click', () => playback.toggleTrackSolo(Number(b.dataset.trackSolo)))
+      })
+      els.trackControlsList.querySelectorAll<HTMLButtonElement>('[data-track-select]').forEach((b) => {
+        b.addEventListener('click', () => playback.selectVisibleTrack(Number(b.dataset.trackSelect)))
+      })
+      els.trackControlsList.querySelector('[data-track-all]')?.addEventListener('click', () => playback.selectVisibleTrack('all'))
+    } else {
+      els.trackControlsList.hidden = true
+      els.trackControlsList.replaceChildren()
+    }
+
+    // Playable target page switcher (when song has >=2 playable structured pages)
+    const song = currentSong()
+    const playablePages = song.pages.filter((p) => p.type === 'alphatex' || p.type === 'musicxml' || p.type === 'gp')
+    if (playablePages.length > 1) {
+      els.playbackTargetBar.hidden = false
+      els.playbackTargetBar.innerHTML = playablePages.map((p, idx) => `
+        <button type="button" class="tool-chip ${p.id === snap.activePageId ? 'active' : ''}" data-switch-target="${escapeHtml(p.id)}">目标${idx + 1}: ${escapeHtml(stripExt(p.name).slice(0, 12))}</button>
+      `).join('')
+      els.playbackTargetBar.querySelectorAll<HTMLButtonElement>('[data-switch-target]').forEach((b) => {
+        b.addEventListener('click', () => { void switchPlaybackTarget(b.dataset.switchTarget || '') })
+      })
+    } else {
+      els.playbackTargetBar.hidden = true
+      els.playbackTargetBar.replaceChildren()
+    }
+  }
+
+  function renderSavedSegmentsList(): void {
+    const song = currentSong()
+    if (!song.segments.length) {
+      els.savedSegmentsList.hidden = true
+      els.savedSegmentsList.replaceChildren()
+      return
+    }
+    els.savedSegmentsList.hidden = false
+    els.savedSegmentsList.innerHTML = song.segments.map((seg) => `
+      <div class="segment-item" data-load-segment="${escapeHtml(seg.id)}">
+        <div class="segment-copy">
+          <strong>${escapeHtml(seg.title)} · ${seg.bpm} BPM (${Math.round((seg.speedRatio || 1) * 100)}%)${seg.countInBeats > 0 ? ' · 预备拍' : ''}</strong>
+          ${seg.note ? `<small>${escapeHtml(seg.note)}</small>` : ''}
+        </div>
+        <button type="button" class="segment-del-btn" data-del-segment="${escapeHtml(seg.id)}" aria-label="删除片段">${ICONS.trash}</button>
+      </div>
+    `).join('')
+    els.savedSegmentsList.querySelectorAll<HTMLElement>('[data-load-segment]').forEach((row) => {
+      row.addEventListener('click', (ev) => {
+        if ((ev.target as HTMLElement).closest('[data-del-segment]')) return
+        const seg = song.segments.find((s) => s.id === row.dataset.loadSegment)
+        if (!seg) return
+        void applySavedSegment(seg.id, false)
+      })
+    })
+    els.savedSegmentsList.querySelectorAll<HTMLButtonElement>('[data-del-segment]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation()
+        if (deletePracticeSegment(song, btn.dataset.delSegment || '')) {
+          saveSongs()
+          renderSavedSegmentsList()
+          updateResumeCapsule()
+          setStatus('已删除练习片段')
+        }
+      })
+    })
+  }
+
+  async function applySavedSegment(segmentId: string, startPlaying = false): Promise<void> {
+    const song = currentSong()
+    const seg = song.segments.find((s) => s.id === segmentId)
+    if (!seg) return
+    if (seg.anchor.pageId && seg.anchor.pageId !== playback.getActivePageId()) {
+      const targetPage = song.pages.find((p) => p.id === seg.anchor.pageId)
+      if (targetPage && (targetPage.type === 'alphatex' || targetPage.type === 'musicxml' || targetPage.type === 'gp')) {
+        await switchPlaybackTarget(targetPage.id)
+      }
+    }
+    playback.setSpeedRatio(seg.speedRatio || 1)
+    playback.setCountIn((seg.countInBeats || 0) > 0)
+    if (seg.loopA && seg.loopB) {
+      playback.setLoopRange(seg.loopA, seg.loopB, true)
+    }
+    els.segmentNoteInput.value = seg.note || ''
+    restoreAnchorNow(seg.anchor)
+    song.resume = {
+      anchor: { ...seg.anchor },
+      bpm: seg.bpm,
+      segmentId: seg.id,
+      notePreview: seg.note || seg.title,
+      updatedAt: Date.now(),
+    }
+    saveSongs()
+    updateResumeCapsule()
+    if (startPlaying) {
+      playback.playPause()
+      setStatus(`已按上次设置开练：${seg.title}`)
+    } else {
+      setStatus(`已载入片段：${seg.title}`)
+    }
+  }
+
+  function destroyApi(): void {
+    playback.deactivateAll()
+    for (const staticApi of state.staticVectorApis.values()) {
+      try { staticApi.destroy?.() } catch { /* ignore */ }
+    }
+    state.staticVectorApis.clear()
   }
 
   function clearScore(nextToken: EpochToken): void {
     void nextToken
     autoScroll.stop()
+    setPracticePanelOpen(false)
     destroyApi()
     for (const mgr of state.pdfManagers.values()) mgr.destroy()
     state.pdfManagers.clear()
@@ -839,6 +1089,14 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       els.landscapeResumeBtn.hidden = true
       return
     }
+    const seg = resume.segmentId ? song.segments.find((s) => s.id === resume.segmentId) : undefined
+    if (seg) {
+      els.resumeText.textContent = formatSegmentCapsuleText(seg)
+      els.resumeCta.textContent = '一键开练'
+      els.resumeBar.hidden = false
+      els.landscapeResumeBtn.hidden = false
+      return
+    }
     const unit = findUnitByAnchor(state.logicalUnits, resume.anchor)
     const pageLabel = unit
       ? `第 ${unit.displayPageNum} / ${unit.totalDisplayPages} 页`
@@ -850,6 +1108,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       ? `续练 · ${pageLabel} · ${preview.slice(0, 22)}${preview.length > 22 ? '…' : ''} · ${resume.bpm} BPM`
       : `续练 · ${pageLabel} · ${resume.bpm} BPM`
     els.resumeText.textContent = compactText
+    els.resumeCta.textContent = '回到标记'
     els.resumeBar.hidden = false
     els.landscapeResumeBtn.hidden = false
   }
@@ -1401,12 +1660,16 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     }
   }
 
-  function createAlphaTabApi(host: HTMLElement, kind: PageSourceKind, token: EpochToken): AlphaTabApiLike {
+  function createAlphaTabApi(
+    host: HTMLElement,
+    kind: PageSourceKind,
+    enablePlayer: boolean,
+  ): AlphaTabPlayerApiLike {
     const alphaTab = window.alphaTab
     if (!alphaTab?.AlphaTabApi) {
       throw new Error('当前页面未加载 alphaTab，请使用 npm run dev 或 APK')
     }
-    const api = new alphaTab.AlphaTabApi(host, {
+    return new alphaTab.AlphaTabApi(host, {
       core: {
         engine: 'svg',
         scriptFile: assetUrl('alphatab/alphaTab.min.js'),
@@ -1417,38 +1680,21 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         staveProfile: kind === 'musicxml' ? 'default' : 'tab',
         layoutMode: 'page',
       },
-      player: {
-        enablePlayer: true,
-        soundFont: assetUrl('soundfont/sonivox.sf2'),
-      },
+      player: enablePlayer
+        ? {
+            enablePlayer: true,
+            enableCursor: true,
+            enableUserInteraction: true,
+            scrollElement: els.scroll,
+            scrollMode: 'Off',
+            soundFont: assetUrl('soundfont/sonivox.sf2'),
+          }
+        : {
+            enablePlayer: false,
+            enableCursor: false,
+            enableUserInteraction: false,
+          },
     })
-    api.renderFinished.on(() => {
-      if (!epochGuard.isCurrent(token)) return
-      state.hasVector = true
-      els.player.hidden = false
-      els.standDock.classList.add('has-player')
-      hideBootFallback()
-      setStatus(`真实谱面已渲染 · ${countSongLogicalPages(currentSong().pages)} 页`)
-    })
-    api.error.on((error) => {
-      if (!epochGuard.isCurrent(token)) return
-      const msg = error && typeof error === 'object' && 'message' in error ? String((error as { message: unknown }).message) : String(error)
-      setStatus(`谱面错误：${msg}`, true)
-    })
-    api.playerStateChanged.on((event) => {
-      if (!epochGuard.isCurrent(token)) return
-      state.playing = event.state === alphaTab.synth.PlayerState.Playing
-      els.play.classList.toggle('playing', state.playing)
-      els.play.innerHTML = state.playing ? ICONS.pause : ICONS.play
-    })
-    api.playerPositionChanged.on((event) => {
-      if (!epochGuard.isCurrent(token) || !state.playing || !api.score?.masterBars?.length) return
-      const total = api.score.masterBars.length
-      const barIndex = Math.max(0, Math.min(total - 1, Math.floor((event.currentTick / Math.max(event.endTick, 1)) * total)))
-      const target = host.querySelector(`[data-bar-index="${barIndex}"]`)
-      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    })
-    return api
   }
 
   async function appendVectorPage(
@@ -1456,18 +1702,49 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     blob: Blob | null,
     unit: LogicalPageUnit,
     token: EpochToken,
+    isActiveTarget: boolean,
   ): Promise<boolean> {
     await ensureExternalLibs()
     if (!epochGuard.isCurrent(token)) return false
 
-    const stage = createLogicalPageShell(unit, 'score-vector-page')
+    const stage = createLogicalPageShell(unit, `score-vector-page ${isActiveTarget ? 'is-playback-target' : ''}`)
+    const headerBar = document.createElement('div')
+    headerBar.className = 'vector-target-bar'
+    headerBar.innerHTML = isActiveTarget
+      ? `<span class="target-pill active">当前播放目标</span>`
+      : `<button type="button" class="target-pill" data-activate-player="${escapeHtml(page.id)}">设为播放目标</button>`
+    headerBar.querySelector<HTMLButtonElement>('[data-activate-player]')?.addEventListener('click', () => {
+      void switchPlaybackTarget(page.id)
+    })
+
     const host = document.createElement('div')
     host.className = 'vector-host'
-    stage.append(host)
+    stage.append(headerBar, host)
     els.host.append(stage)
 
-    const api = createAlphaTabApi(host, page.type, token)
-    state.api = api
+    const api = createAlphaTabApi(host, page.type, isActiveTarget)
+    if (isActiveTarget) {
+      const resumeCtx = resolveNextDayResumeContext(currentSong())
+      const matchesResume = resumeCtx && resumeCtx.pageId === page.id
+      playback.activateTarget(page.id, page.name, api, matchesResume
+        ? {
+            speedRatio: resumeCtx.speedRatio,
+            loopStartBar: resumeCtx.loopA ?? null,
+            loopEndBar: resumeCtx.loopB ?? null,
+            loopEnabled: Boolean(resumeCtx.loopA && resumeCtx.loopB),
+            countInEnabled: resumeCtx.countInEnabled,
+          }
+        : undefined)
+      if (matchesResume && resumeCtx.note) {
+        els.segmentNoteInput.value = resumeCtx.note
+      }
+      state.hasVector = true
+      els.player.hidden = false
+      els.standDock.classList.add('has-player')
+    } else {
+      state.staticVectorApis.set(page.id, api)
+    }
+
     const rendered = new Promise<boolean>((resolve) => {
       let settled = false
       const finish = (ok: boolean) => { if (settled) return; settled = true; resolve(ok) }
@@ -1486,8 +1763,27 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     }
 
     const ok = await rendered
-    if (!ok) stage.remove()
+    if (!ok) {
+      if (isActiveTarget) playback.deactivateAll()
+      else {
+        try { api.destroy?.() } catch { /* ignore */ }
+        state.staticVectorApis.delete(page.id)
+      }
+      stage.remove()
+    }
     return ok
+  }
+
+  async function switchPlaybackTarget(pageId: string): Promise<boolean> {
+    const song = currentSong()
+    const target = song.pages.find((p) => p.id === pageId && (p.type === 'alphatex' || p.type === 'musicxml' || p.type === 'gp'))
+    if (!target) return false
+    if (state.targetPlayablePageId === pageId && playback.getActivePageId() === pageId) return true
+    state.targetPlayablePageId = pageId
+    await renderSong(song, false)
+    jumpToPageId(pageId)
+    setStatus(`已切换播放目标：${target.name}`)
+    return true
   }
 
   async function renderSong(song: SongDocument, isSongSwitch = false): Promise<number> {
@@ -1495,6 +1791,16 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     clearScore(token)
     setTitle(song.title)
     setStatus(`正在打开《${song.title}》…`)
+
+    const playablePages = song.pages.filter((p) => p.type === 'alphatex' || p.type === 'musicxml' || p.type === 'gp')
+    const resumeCtx = resolveNextDayResumeContext(song)
+    if (!playablePages.length) {
+      state.targetPlayablePageId = null
+    } else if (isSongSwitch || !state.targetPlayablePageId || !playablePages.some((p) => p.id === state.targetPlayablePageId)) {
+      state.targetPlayablePageId =
+        (resumeCtx && playablePages.some((p) => p.id === resumeCtx.pageId) ? resumeCtx.pageId : null) ||
+        playablePages[0].id
+    }
 
     state.logicalUnits = buildLogicalPageIndex(song.pages)
     const preferredAnchor = song.lastAnchor || song.resume?.anchor || null
@@ -1505,6 +1811,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     refreshProgressDisplay()
     updateResumeCapsule()
     renderMarkerListInDrawer()
+    renderSavedSegmentsList()
     applyReadingModeAndZoomUi()
 
     if (!song.pages.length) {
@@ -1537,7 +1844,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
           else { failedPages += 1; appendMissingPage(page, index) }
         } else if (page.type === 'gp' || page.type === 'musicxml' || page.type === 'alphatex') {
           if (page.type === 'alphatex' || blob) {
-            const ok = await appendVectorPage(page, blob, unit, token)
+            const ok = await appendVectorPage(page, blob, unit, token, page.id === state.targetPlayablePageId)
             if (!ok) { failedPages += 1; appendMissingPage(page, index, '谱面渲染失败，请重新导入文件') }
           } else { failedPages += 1; appendMissingPage(page, index, '矢量谱文件不可用') }
         } else {
@@ -2308,14 +2615,13 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     state.noteSaveTimer = window.setTimeout(() => { els.noteSaved.textContent = '自动保存' }, 900)
   }
 
-  function setBpm(value: number): void {
-    state.bpm = Math.max(40, Math.min(220, value))
+  function adjustPlaybackSpeedRatio(delta: number): void {
+    const snap = playback.getSnapshot()
+    const nextSnap = playback.setSpeedRatio(snap.speedRatio + delta)
     const song = currentSong()
-    song.defaultBpm = state.bpm
+    song.defaultBpm = nextSnap.effectiveBpm
     song.updatedAt = Date.now()
-    els.bpm.textContent = `${state.bpm} BPM`
     saveSongs()
-    if (state.api) state.api.playbackSpeed = state.bpm / 90
   }
 
   function syncOrientationClass(): void {
@@ -2489,10 +2795,15 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   })
 
   const jumpToResume = () => {
-    const resume = currentSong().resume
+    const song = currentSong()
+    const resume = song.resume
     if (!resume) return
+    if (resume.segmentId && song.segments.some((s) => s.id === resume.segmentId)) {
+      void applySavedSegment(resume.segmentId, true)
+      return
+    }
     if (resume.markerId) {
-      const m = currentSong().markers.find((item) => item.id === resume.markerId)
+      const m = song.markers.find((item) => item.id === resume.markerId)
       if (m) { m.practiceHits = Math.max(1, (m.practiceHits || 1) + 1); saveSongs(); renderHeatmapRail() }
     }
     restoreAnchorNow(resume.anchor)
@@ -2513,9 +2824,70 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
 
   els.prevPage.addEventListener('click', () => stepPage(-1))
   els.nextPage.addEventListener('click', () => stepPage(1))
-  els.play.addEventListener('click', () => state.api?.playPause())
-  q('#bpmDown').addEventListener('click', () => setBpm(state.bpm - 5))
-  q('#bpmUp').addEventListener('click', () => setBpm(state.bpm + 5))
+  els.play.addEventListener('click', () => playback.playPause())
+  els.bpm.addEventListener('click', () => setPracticePanelOpen(!state.practicePanelOpen))
+  q('#bpmDown').addEventListener('click', () => adjustPlaybackSpeedRatio(-0.05))
+  q('#bpmUp').addEventListener('click', () => adjustPlaybackSpeedRatio(0.05))
+  els.resetTempoBtn.addEventListener('click', () => { playback.resetToOriginalTempo(); setStatus('已恢复原速 1.0×') })
+  els.stopPlaybackBtn.addEventListener('click', () => { playback.stop(); setStatus('已停止播放') })
+  els.practicePanel.querySelectorAll<HTMLButtonElement>('[data-speed-ratio]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const ratio = Number(btn.dataset.speedRatio)
+      if (Number.isFinite(ratio)) playback.setSpeedRatio(ratio)
+    })
+  })
+  els.prevBarBtn.addEventListener('click', () => playback.seekToBar(playback.getSnapshot().currentBarNumber - 1))
+  els.nextBarBtn.addEventListener('click', () => playback.seekToBar(playback.getSnapshot().currentBarNumber + 1))
+  els.loopToggleBtn.addEventListener('click', () => {
+    const snap = playback.getSnapshot()
+    if (snap.loopEnabled) {
+      playback.clearLoop()
+      setStatus('已关闭 A–B 循环')
+    } else {
+      const a = Math.max(1, Number(els.loopStartInput.value) || 1)
+      const b = Math.max(a, Number(els.loopEndInput.value) || Math.min(snap.totalBars, a + 1))
+      playback.setLoopRange(a, b, true)
+      setStatus(`已开启小节 ${a}–${b} A–B 循环`)
+    }
+  })
+  els.countInToggleBtn.addEventListener('click', () => {
+    const next = !playback.getSnapshot().countInEnabled
+    playback.setCountIn(next)
+    setStatus(next ? '已开启预备拍' : '已关闭预备拍')
+  })
+  els.metronomeToggleBtn.addEventListener('click', () => {
+    const next = !playback.getSnapshot().metronomeEnabled
+    playback.setMetronome(next)
+    setStatus(next ? '已开启节拍器' : '已关闭节拍器')
+  })
+  els.stepUpToggleBtn.addEventListener('click', () => {
+    const next = !playback.getSnapshot().stepUpEnabled
+    playback.setStepUp(next, 0.05)
+    setStatus(next ? '已开启每轮循环 +5% 逐轮提速' : '已关闭逐轮提速')
+  })
+  els.saveSegmentBtn.addEventListener('click', () => {
+    const song = currentSong()
+    const snap = playback.getSnapshot()
+    const pageId = snap.activePageId || song.pages[0]?.id || ''
+    if (!pageId) return
+    const loopA = snap.loopEnabled && snap.loopStartBar ? snap.loopStartBar : Math.max(1, Number(els.loopStartInput.value) || snap.currentBarNumber)
+    const loopB = snap.loopEnabled && snap.loopEndBar ? snap.loopEndBar : Math.max(loopA, Number(els.loopEndInput.value) || loopA)
+    const seg = savePracticeSegment(song, {
+      anchor: state.activeAnchor && state.activeAnchor.pageId === pageId
+        ? state.activeAnchor
+        : { songId: song.id, pageId, relY: 0.2, relX: 0.5 },
+      note: els.segmentNoteInput.value,
+      originalBpm: snap.originalBpm,
+      speedRatio: snap.speedRatio,
+      countInBeats: snap.countInEnabled ? 4 : 0,
+      loopA,
+      loopB,
+    })
+    saveSongs()
+    renderSavedSegmentsList()
+    updateResumeCapsule()
+    setStatus(`已保存续练片段：${seg.title}（${seg.bpm} BPM）`)
+  })
 
   els.scroll.addEventListener('scroll', handleScroll, { passive: true })
   els.scroll.addEventListener('wheel', handleUserScrollInterrupt, { passive: true })
@@ -2600,12 +2972,13 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   }
   window.addEventListener('android-incoming-file', openIncomingAndroidFile)
 
-  // Android back key hierarchy: immersive mode FIRST, then modals/tools/drawers
+  // Android back key hierarchy: immersive mode FIRST, then modals/tools/practice/drawers
   window.handleAndroidBack = () => {
     if (state.immersive) { setImmersive(false); return true }
     if (!els.markerModal.hidden) { closeMarkerModal(); return true }
     if (!els.importModal.hidden) { closeImportPreview(); return true }
     if (!els.newSongModal.hidden) { closeNewSong(); return true }
+    if (state.practicePanelOpen) { setPracticePanelOpen(false); return true }
     if (state.toolsOpen) { setToolsPanelOpen(false); return true }
     if (els.noteDrawer.classList.contains('open')) { closeNotes(); return true }
     if (els.library.classList.contains('open')) { closeLibrary(); return true }
@@ -2637,6 +3010,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       const first = state.pdfManagers.values().next().value as PdfRenderManager | undefined
       return first ? first.getMetrics() : null
     },
+    getPlaybackState: () => playback.getSnapshot(),
+    getPlaybackTimeline: () => playback.getTimeline(),
     renderCurrentSong: () => renderSong(currentSong()),
     restoreAnchorNow,
     addMarkerAtCurrentSpot,
@@ -2645,6 +3020,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     setZoomScale,
     setReadingMode,
     setImmersive,
+    setPracticePanelOpen,
+    switchPlaybackTarget,
     destroy: () => {
       autoScroll.destroy()
       epochGuard.flushCleanups()
