@@ -5,6 +5,7 @@ import {
   clamp01,
   stripExt,
   uid,
+  type FontScaleMode,
   type PageMarker,
   type PageSourceKind,
   type ReadingMode,
@@ -15,6 +16,13 @@ import {
   type TrashEntry,
 } from '../domain/model'
 import { migrateLibraryFromStorage } from '../domain/migrations'
+import {
+  dismissSampleSongs,
+  formatWrapUpCapsuleText,
+  restoreOriginalSampleSong,
+  saveSessionWrapUp,
+  summarizeSongVersion,
+} from '../services/onboardingService'
 import {
   buildLogicalPageIndex,
   countSongLogicalPages,
@@ -127,6 +135,7 @@ export interface WorkspaceHandle {
     logicalUnits: LogicalPageUnit[]
     songs: SongDocument[]
     theme: ThemeMode
+    fontScale: FontScaleMode
     immersive: boolean
     readingMode: ReadingMode
     zoomScale: number
@@ -143,6 +152,11 @@ export interface WorkspaceHandle {
   setZoomScale: (scale: number) => void
   setReadingMode: (mode: ReadingMode) => void
   setImmersive: (enabled: boolean) => void
+  setTheme: (theme: ThemeMode) => void
+  setFontScale: (scale: FontScaleMode) => void
+  dismissSample: () => void
+  restoreSample: () => void
+  openWrapUpModal: () => void
   setPracticePanelOpen: (open: boolean) => void
   switchPlaybackTarget: (pageId: string) => Promise<boolean>
   exportCurrentSongBytes: () => Promise<{ fileName: string; zippedBytes: Uint8Array; fileHashes: Record<string, string> }>
@@ -155,7 +169,35 @@ const VALID_THEMES: ThemeMode[] = ['light', 'dark', 'lowlight']
 const THEME_LABELS: Record<ThemeMode, string> = {
   light: '浅色纸面',
   dark: '深色护眼',
-  lowlight: '低光谱架',
+  lowlight: '低光护谱',
+}
+const VALID_FONT_SCALES: FontScaleMode[] = ['standard', 'large']
+const EMPTY_PLACEHOLDER_SONG: SongDocument = {
+  schemaVersion: SCHEMA_VERSION,
+  id: '__empty__',
+  title: '我的谱夹',
+  author: '',
+  tags: [],
+  tuning: 'Standard',
+  capo: 0,
+  defaultBpm: 80,
+  favorite: false,
+  imageScale: 1,
+  zoomScale: 1,
+  readingMode: 'continuous',
+  runwayEnabled: true,
+  note: '',
+  coverBlobId: null,
+  lastPageId: null,
+  lastScrollTop: 0,
+  lastAnchor: null,
+  markers: [],
+  segments: [],
+  resume: null,
+  createdAt: 0,
+  updatedAt: 0,
+  lastOpenedAt: 0,
+  pages: [],
 }
 
 function escapeHtml(value: unknown): string {
@@ -213,6 +255,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   const migrated = migrateLibraryFromStorage(storage)
   const savedTheme = storage.getItem(STORAGE_KEYS.theme) as ThemeMode | null
   const initialTheme: ThemeMode = savedTheme && VALID_THEMES.includes(savedTheme) ? savedTheme : 'light'
+  const savedFontScale = storage.getItem(STORAGE_KEYS.fontScale) as FontScaleMode | null
+  const initialFontScale: FontScaleMode = savedFontScale && VALID_FONT_SCALES.includes(savedFontScale) ? savedFontScale : 'standard'
 
   const epochGuard = new EpochGuard()
 
@@ -230,6 +274,9 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     bpm: number
     playing: boolean
     theme: ThemeMode
+    fontScale: FontScaleMode
+    sampleGuideExpanded: boolean
+    undoTrashId: string | null
     objectUrls: string[]
     thumbnailUrls: string[]
     pendingFiles: File[]
@@ -267,9 +314,12 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     targetPlayablePageId: null,
     pdfManagers: new Map(),
     hasVector: false,
-    bpm: 90,
+    bpm: 80,
     playing: false,
     theme: initialTheme,
+    fontScale: initialFontScale,
+    sampleGuideExpanded: false,
+    undoTrashId: null,
     objectUrls: [],
     thumbnailUrls: [],
     pendingFiles: [],
@@ -302,8 +352,24 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     state.theme = theme
     document.documentElement.dataset.theme = theme
     storage.setItem(STORAGE_KEYS.theme, theme)
+    root.querySelectorAll<HTMLButtonElement>('[data-theme-choice]').forEach((btn) => {
+      const active = btn.dataset.themeChoice === theme
+      btn.classList.toggle('active', active)
+      btn.setAttribute('aria-pressed', String(active))
+    })
+  }
+  function applyFontScale(scale: FontScaleMode): void {
+    state.fontScale = scale
+    document.documentElement.dataset.fontScale = scale
+    storage.setItem(STORAGE_KEYS.fontScale, scale)
+    root.querySelectorAll<HTMLButtonElement>('[data-font-scale-choice]').forEach((btn) => {
+      const active = btn.dataset.fontScaleChoice === scale
+      btn.classList.toggle('active', active)
+      btn.setAttribute('aria-pressed', String(active))
+    })
   }
   applyTheme(state.theme)
+  applyFontScale(state.fontScale)
 
   const bootFallback = document.querySelector<HTMLElement>('#bootFallback')
   function hideBootFallback(): void {
@@ -317,12 +383,39 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     <div class="juitar-shell" id="juitarShell">
       <header class="topbar" id="topbar">
         <button type="button" class="icon-button" id="libraryButton" aria-label="打开谱夹">${ICONS.library}<span>谱夹</span></button>
-        <div class="current-title" id="songTitle"></div>
-        <button type="button" class="import-button" id="importButton" title="支持 JPG、PNG、PDF、GP3/4/5、GPX、MusicXML、AlphaTex">${ICONS.plus}<span>导入</span></button>
+        <div class="current-title-wrap">
+          <div class="current-title" id="songTitle"></div>
+          <span class="version-pill" id="songVersionPill" hidden></span>
+        </div>
+        <button type="button" class="import-button" id="importButton" aria-label="导入谱页文件" title="支持 JPG、PNG、PDF、GP3/4/5、GPX、MusicXML、AlphaTex">${ICONS.plus}<span>导入</span></button>
         <input id="fileInput" type="file" hidden multiple accept=".jpg,.jpeg,.png,.pdf,.gp3,.gp4,.gp5,.gpx,.xml,.musicxml,.atex,image/jpeg,image/png,application/pdf,application/octet-stream,application/xml,text/xml,text/x-alphatex" />
         <input id="zipInput" type="file" hidden accept=".zip,application/zip" />
         <input id="coverInput" type="file" hidden accept="image/jpeg,image/png,.jpg,.jpeg,.png" />
       </header>
+
+      <section class="sample-guide-bar" id="sampleGuideBar" aria-label="首次原创示例练习指导" hidden>
+        <div class="sample-guide-head">
+          <span class="sample-tag">示例练习</span>
+          <span class="sample-head-copy">原创短曲 · 含教学目的、指法、练法与自检</span>
+          <div class="sample-head-actions">
+            <button type="button" class="sample-btn sample-btn-accent" id="toggleSampleGuideBtn" aria-expanded="false">展开练法</button>
+            <button type="button" class="sample-btn" id="dismissSampleBtn">跳过示例</button>
+          </div>
+        </div>
+        <div class="sample-guide-body" id="sampleGuideBody" hidden>
+          <div class="sample-guide-grid">
+            <div><strong>教学目的</strong><p id="sampleGoalText"></p></div>
+            <div><strong>指法提示</strong><p id="sampleFingeringText"></p></div>
+            <div><strong>练法步骤</strong><p id="sampleStepsText"></p></div>
+            <div><strong>自检方法</strong><p id="sampleSelfCheckText"></p></div>
+          </div>
+          <div class="sample-guide-footer">
+            <button type="button" class="tool-chip tool-accent" id="sampleStartSlowBtn">0.75× 循环第 1–4 小节</button>
+            <button type="button" class="tool-chip" id="sampleOpenWrapUpBtn">打开收琴收尾卡</button>
+            <button type="button" class="tool-chip" id="sampleSkipFromBodyBtn">跳过示例进入空库</button>
+          </div>
+        </div>
+      </section>
 
       <div class="resume-bar" id="resumeCapsuleBar" hidden>
         <button type="button" class="resume-capsule" id="resumeCapsuleBtn" aria-label="一键回到续练位置">
@@ -349,7 +442,10 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
           <div class="score-host" id="scoreHost" aria-live="polite"></div>
         </div>
         <aside class="heatmap-rail" id="heatmapRail" aria-label="难点热区回放" hidden></aside>
-        <div class="score-status" id="scoreStatus" role="status" aria-live="polite"></div>
+        <div class="score-status" id="scoreStatus" role="status" aria-live="polite">
+          <span id="scoreStatusText"></span>
+          <button type="button" class="status-undo-btn" id="statusUndoBtn" hidden>撤销</button>
+        </div>
         <button type="button" class="exit-immersive-btn" id="exitImmersiveButton" aria-label="退出沉浸模式" hidden>
           ${ICONS.exitFullscreen}<span>退出沉浸</span>
         </button>
@@ -379,6 +475,18 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
             <span class="speed-readout" id="toolsSpeedReadout">36 px/s</span>
             <button type="button" class="tool-chip" id="scrollSpeedUp" aria-label="加快滚谱速度">+6</button>
           </div>
+        </div>
+        <div class="tools-row">
+          <div class="theme-group" role="group" aria-label="主题切换">
+            <button type="button" class="tool-chip" data-theme-choice="light" aria-label="切换浅色纸面主题">浅色</button>
+            <button type="button" class="tool-chip" data-theme-choice="dark" aria-label="切换深色护眼主题">深色</button>
+            <button type="button" class="tool-chip" data-theme-choice="lowlight" aria-label="切换低光护谱主题">低光</button>
+          </div>
+          <div class="font-group" role="group" aria-label="字号切换">
+            <button type="button" class="tool-chip" data-font-scale-choice="standard" aria-label="标准字号">标准字</button>
+            <button type="button" class="tool-chip" data-font-scale-choice="large" aria-label="大字模式">大字</button>
+          </div>
+          <button type="button" class="tool-chip tool-accent" id="openWrapUpFromToolsBtn" aria-label="打开练习会话收尾卡">收琴收尾卡</button>
         </div>
       </div>
 
@@ -416,8 +524,9 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         </div>
         <div class="track-controls-list" id="trackControlsList" hidden></div>
         <div class="practice-row segment-save-row">
-          <input id="segmentNoteInput" type="text" maxlength="160" placeholder="写下本段指法提醒（下次冷启动直接续练）…" />
+          <input id="segmentNoteInput" type="text" maxlength="160" aria-label="本段指法提醒" placeholder="写下本段指法提醒（下次冷启动直接续练）…" />
           <button type="button" class="tool-chip tool-accent" id="saveSegmentBtn">保存续练片段</button>
+          <button type="button" class="tool-chip" id="openWrapUpBtn" aria-label="记录本次收琴收尾卡">收尾卡</button>
         </div>
         <div class="saved-segments-list" id="savedSegmentsList" hidden></div>
       </div>
@@ -464,10 +573,11 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         <p class="drawer-hint">打开即回到上次锚点位置，所有修改本地离线保存。</p>
         <div class="library-list" id="libraryList"></div>
         <section class="song-meta" id="songMeta">
-          <div class="song-meta-head"><strong>曲目资料</strong><span>自动保存</span></div>
+          <div class="song-meta-head"><strong>曲目资料与版本标识</strong><span>自动保存</span></div>
           <div class="song-meta-grid">
+            <label>版本备注<input id="songVersionLabel" placeholder="例如：原版独奏 / 排练伴奏" /></label>
             <label>作者<input id="songAuthor" /></label>
-            <label>调弦<input id="songTuning" placeholder="Standard" /></label>
+            <label>调弦<input id="songTuning" placeholder="Standard / 未知留空" /></label>
             <label>变调夹<input id="songCapo" type="number" min="0" max="24" /></label>
             <label>默认 BPM<input id="songDefaultBpm" type="number" min="40" max="240" /></label>
             <label class="song-tags-field">标签（逗号分隔）<input id="songTags" placeholder="例如：指弹, 演出, 慢练" /></label>
@@ -476,6 +586,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         <section class="page-manager" id="pageManager"></section>
         <section class="library-actions">
           <button type="button" id="themeToggleButton">${ICONS.theme}<span id="themeToggleLabel">主题：浅色纸面</span></button>
+          <button type="button" id="fontScaleToggleButton"><span id="fontScaleToggleLabel">字号：标准</span></button>
           <button type="button" id="immersiveButton">${ICONS.fullscreen}<span>沉浸模式</span></button>
           <button type="button" id="wakeLockButton">保持屏幕常亮</button>
           <button type="button" id="renameSongButton">重命名当前曲目</button>
@@ -484,6 +595,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
           <button type="button" id="deleteSongButton">删除当前曲目</button>
           <button type="button" id="exportZipButton">导出曲目备份</button>
           <button type="button" id="importZipButton">导入曲目备份</button>
+          <button type="button" id="restoreSampleButton">恢复示例练习</button>
           <button type="button" id="recentDeleteButton">最近删除</button>
         </section>
         <section class="trash-panel" id="trashPanel" hidden></section>
@@ -561,6 +673,26 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
           </div>
         </div>
       </div>
+
+      <div class="wrapup-modal" id="wrapUpModal" hidden>
+        <div class="modal-card">
+          <div class="modal-head">
+            <strong>练习会话收尾卡</strong>
+            <button type="button" class="close-button" id="cancelWrapUp" aria-label="关闭收尾卡">${ICONS.close}</button>
+          </div>
+          <p class="modal-subtitle" id="wrapUpSummary">收琴前记录当前锚点、速度与下一次开练提醒，不虚构掌握度评分。</p>
+          <label class="field-label" for="wrapUpBpmInput">本次稳定速度（BPM）</label>
+          <input id="wrapUpBpmInput" type="number" min="40" max="240" value="80" />
+          <label class="field-label" for="wrapUpRepsInput">本次完成遍数（如实计数）</label>
+          <input id="wrapUpRepsInput" type="number" min="0" max="999" value="3" />
+          <label class="field-label" for="wrapUpFocusInput">下次先练什么（一句话提醒）</label>
+          <input id="wrapUpFocusInput" type="text" maxlength="120" placeholder="例如：明天先用 60 BPM 慢练第 3 小节换把" />
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" id="cancelWrapUpBottom">取消</button>
+            <button type="button" class="primary-button" id="saveWrapUpButton">保存收尾并更新续练</button>
+          </div>
+        </div>
+      </div>
     </div>
   `
 
@@ -573,12 +705,22 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   const els = {
     shell: q<HTMLElement>('#juitarShell'),
     title: q<HTMLElement>('#songTitle'),
+    versionPill: q<HTMLElement>('#songVersionPill'),
+    sampleGuideBar: q<HTMLElement>('#sampleGuideBar'),
+    sampleGuideBody: q<HTMLElement>('#sampleGuideBody'),
+    toggleSampleGuideBtn: q<HTMLButtonElement>('#toggleSampleGuideBtn'),
+    sampleGoalText: q<HTMLElement>('#sampleGoalText'),
+    sampleFingeringText: q<HTMLElement>('#sampleFingeringText'),
+    sampleStepsText: q<HTMLElement>('#sampleStepsText'),
+    sampleSelfCheckText: q<HTMLElement>('#sampleSelfCheckText'),
     noteTitle: q<HTMLElement>('#noteSongTitle'),
     scoreMain: q<HTMLElement>('#scoreMain'),
     scroll: q<HTMLElement>('#scoreScroll'),
     host: q<HTMLElement>('#scoreHost'),
     heatmapRail: q<HTMLElement>('#heatmapRail'),
     status: q<HTMLElement>('#scoreStatus'),
+    statusText: q<HTMLElement>('#scoreStatusText'),
+    statusUndoBtn: q<HTMLButtonElement>('#statusUndoBtn'),
     resumeBar: q<HTMLElement>('#resumeCapsuleBar'),
     resumeBtn: q<HTMLButtonElement>('#resumeCapsuleBtn'),
     resumeText: q<HTMLElement>('#resumeCapsuleText'),
@@ -642,6 +784,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     libraryTagStrip: q<HTMLElement>('#libraryTagStrip'),
     recentStrip: q<HTMLElement>('#recentStrip'),
     librarySearch: q<HTMLInputElement>('#librarySearch'),
+    songMeta: q<HTMLElement>('#songMeta'),
+    versionLabel: q<HTMLInputElement>('#songVersionLabel'),
     author: q<HTMLInputElement>('#songAuthor'),
     tuning: q<HTMLInputElement>('#songTuning'),
     capo: q<HTMLInputElement>('#songCapo'),
@@ -651,6 +795,9 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     trashPanel: q<HTMLElement>('#trashPanel'),
     themeToggle: q<HTMLButtonElement>('#themeToggleButton'),
     themeToggleLabel: q<HTMLElement>('#themeToggleLabel'),
+    fontScaleToggle: q<HTMLButtonElement>('#fontScaleToggleButton'),
+    fontScaleToggleLabel: q<HTMLElement>('#fontScaleToggleLabel'),
+    restoreSampleBtn: q<HTMLButtonElement>('#restoreSampleButton'),
     immersive: q<HTMLButtonElement>('#immersiveButton'),
     wakeLock: q<HTMLButtonElement>('#wakeLockButton'),
     renameSong: q<HTMLButtonElement>('#renameSongButton'),
@@ -677,12 +824,24 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     newSongName: q<HTMLInputElement>('#newSongName'),
     songModalTitle: q<HTMLElement>('#songModalTitle'),
     songModalHint: q<HTMLElement>('#songModalHint'),
+    wrapUpModal: q<HTMLElement>('#wrapUpModal'),
+    wrapUpSummary: q<HTMLElement>('#wrapUpSummary'),
+    wrapUpBpmInput: q<HTMLInputElement>('#wrapUpBpmInput'),
+    wrapUpRepsInput: q<HTMLInputElement>('#wrapUpRepsInput'),
+    wrapUpFocusInput: q<HTMLInputElement>('#wrapUpFocusInput'),
   }
 
   els.themeToggleLabel.textContent = `主题：${THEME_LABELS[state.theme]}`
+  els.fontScaleToggleLabel.textContent = `字号：${state.fontScale === 'large' ? '大字' : '标准'}`
+  applyTheme(state.theme)
+  applyFontScale(state.fontScale)
+
+  function hasSongs(): boolean {
+    return state.songs.length > 0
+  }
 
   function currentSong(): SongDocument {
-    return state.songs.find((song) => song.id === state.currentSongId) || state.songs[0]
+    return state.songs.find((song) => song.id === state.currentSongId) || state.songs[0] || EMPTY_PLACEHOLDER_SONG
   }
 
   function saveSongs(): boolean {
@@ -694,14 +853,42 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     return true
   }
 
-  function setStatus(text: string, error = false): void {
-    els.status.textContent = text
+  function setStatus(text: string, error = false, undoTrashId: string | null = null): void {
+    els.statusText.textContent = text
+    state.undoTrashId = undoTrashId
+    els.statusUndoBtn.hidden = !undoTrashId
+    els.status.classList.toggle('has-action', Boolean(undoTrashId))
     els.status.classList.toggle('error', error)
     els.status.classList.toggle('visible', Boolean(text))
     window.clearTimeout(state.statusTimer)
     if (!error && text) {
-      state.statusTimer = window.setTimeout(() => els.status.classList.remove('visible'), 2200)
+      state.statusTimer = window.setTimeout(() => {
+        els.status.classList.remove('visible')
+        state.undoTrashId = null
+        els.statusUndoBtn.hidden = true
+        els.status.classList.remove('has-action')
+      }, undoTrashId ? 6000 : 2200)
     }
+  }
+
+  function renderSampleGuideBar(): void {
+    if (!hasSongs()) {
+      els.sampleGuideBar.hidden = true
+      return
+    }
+    const song = currentSong()
+    if (!song.isSample || !song.sampleGuide) {
+      els.sampleGuideBar.hidden = true
+      return
+    }
+    els.sampleGuideBar.hidden = false
+    els.sampleGoalText.textContent = song.sampleGuide.goal
+    els.sampleFingeringText.textContent = song.sampleGuide.fingering
+    els.sampleStepsText.textContent = song.sampleGuide.steps
+    els.sampleSelfCheckText.textContent = song.sampleGuide.selfCheck
+    els.sampleGuideBody.hidden = !state.sampleGuideExpanded
+    els.toggleSampleGuideBtn.textContent = state.sampleGuideExpanded ? '收起练法' : '展开练法'
+    els.toggleSampleGuideBtn.setAttribute('aria-expanded', String(state.sampleGuideExpanded))
   }
 
   function setTitle(title: string): void {
@@ -709,6 +896,20 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     els.title.title = title
     els.noteTitle.textContent = title
     document.title = `Juitar · ${title}`
+    if (!hasSongs()) {
+      els.versionPill.hidden = true
+      return
+    }
+    const song = currentSong()
+    const summary = summarizeSongVersion(song, state.songs)
+    const showPill = Boolean(summary.hasDuplicateTitle || song.versionLabel || song.capo > 0 || (song.tuning && song.tuning !== 'Standard'))
+    if (showPill) {
+      els.versionPill.textContent = summary.compactLine
+      els.versionPill.title = summary.compactLine
+      els.versionPill.hidden = false
+    } else {
+      els.versionPill.hidden = true
+    }
   }
 
   async function applyKeepAwake(desired: boolean): Promise<void> {
@@ -1098,11 +1299,23 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   }
 
   function updateResumeCapsule(): void {
+    if (!hasSongs()) {
+      els.resumeBar.hidden = true
+      els.landscapeResumeBtn.hidden = true
+      return
+    }
     const song = currentSong()
     const resume = song.resume
     if (!resume) {
       els.resumeBar.hidden = true
       els.landscapeResumeBtn.hidden = true
+      return
+    }
+    if (song.lastWrapUp && song.lastWrapUp.recordedAt >= resume.updatedAt) {
+      els.resumeText.textContent = formatWrapUpCapsuleText(song.lastWrapUp)
+      els.resumeCta.textContent = '继续上次'
+      els.resumeBar.hidden = false
+      els.landscapeResumeBtn.hidden = false
       return
     }
     const seg = resume.segmentId ? song.segments.find((s) => s.id === resume.segmentId) : undefined
@@ -1577,9 +1790,15 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     body.innerHTML = `
       <strong>${escapeHtml(page.name || '未命名谱页')}</strong>
       <p>${escapeHtml(message)}</p>
-      <small>请重新导入这一页，或从备份恢复曲目。</small>
-      <button class="missing-reimport" type="button">重新导入谱页</button>
+      <small>请重试加载、重新导入这一页，或从备份恢复曲目。</small>
+      <div class="missing-page-actions">
+        <button class="missing-retry" type="button">重试加载</button>
+        <button class="missing-reimport" type="button">重新导入谱页</button>
+      </div>
     `
+    body.querySelector<HTMLButtonElement>('.missing-retry')?.addEventListener('click', () => {
+      void renderSong(currentSong())
+    })
     body.querySelector<HTMLButtonElement>('.missing-reimport')?.addEventListener('click', () => {
       state.reimportPageId = page.id
       els.file.click()
@@ -1805,6 +2024,38 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   async function renderSong(song: SongDocument, isSongSwitch = false): Promise<number> {
     const token = isSongSwitch ? epochGuard.nextSong() : epochGuard.nextRender()
     clearScore(token)
+    renderSampleGuideBar()
+
+    if (!hasSongs()) {
+      setTitle('我的谱夹（空）')
+      state.logicalUnits = []
+      state.activeAnchor = null
+      state.currentUnitKey = null
+      refreshProgressDisplay()
+      updateResumeCapsule()
+      els.host.innerHTML = `
+        <div class="empty-score" id="emptyLibraryState">
+          <div class="empty-score-card">
+            <strong>谱夹还是空的</strong>
+            <p>导入图片、PDF、GP、MusicXML 或 AlphaTex 开始练琴；所有文件离线保存在本机。</p>
+            <div class="empty-score-actions">
+              <button type="button" class="primary-button" id="emptyImportBtn">导入我的谱子</button>
+              <button type="button" class="secondary-button" id="emptyRestoreSampleBtn">恢复示例练习</button>
+            </div>
+          </div>
+        </div>
+      `
+      els.host.querySelector<HTMLButtonElement>('#emptyImportBtn')?.addEventListener('click', () => {
+        state.reimportPageId = null
+        els.file.click()
+      })
+      els.host.querySelector<HTMLButtonElement>('#emptyRestoreSampleBtn')?.addEventListener('click', () => {
+        restoreSampleNow()
+      })
+      hideBootFallback()
+      return 0
+    }
+
     setTitle(song.title)
     setStatus(`正在打开《${song.title}》…`)
 
@@ -1905,11 +2156,79 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
 
   function syncSongMeta(): void {
     const song = currentSong()
+    els.versionLabel.value = song.versionLabel || ''
     els.author.value = song.author || ''
-    els.tuning.value = song.tuning || 'Standard'
+    els.tuning.value = song.tuning || ''
     els.capo.value = String(song.capo || 0)
-    els.defaultBpm.value = String(song.defaultBpm || 90)
+    els.defaultBpm.value = String(song.defaultBpm || 80)
     els.tagsInput.value = (song.tags || []).join(', ')
+  }
+
+  function dismissSampleNow(): void {
+    const prevCount = state.songs.length
+    state.songs = dismissSampleSongs(state.songs, storage)
+    if (state.songs.length === prevCount) {
+      setStatus('当前没有示例曲目')
+      return
+    }
+    state.sampleGuideExpanded = false
+    state.currentSongId = state.songs[0]?.id || ''
+    saveSongs()
+    renderLibrary()
+    if (hasSongs()) setSong(currentSong())
+    void renderSong(currentSong(), true)
+    setStatus('已跳过示例练习，可随时在谱夹或空库页恢复')
+  }
+
+  function restoreSampleNow(): void {
+    const res = restoreOriginalSampleSong(state.songs, storage)
+    state.songs = res.songs
+    state.currentSongId = res.sampleSong.id
+    saveSongs()
+    setSong(res.sampleSong)
+    closeLibrary()
+    void renderSong(res.sampleSong, true)
+    setStatus(res.alreadyPresent ? '已切换到示例练习' : '已恢复原创示例练习')
+  }
+
+  function openWrapUpModal(): void {
+    if (!hasSongs()) { setStatus('请先导入或恢复一首曲目', true); return }
+    const song = currentSong()
+    const snap = playback.getSnapshot()
+    const curBpm = snap.activePageId ? snap.effectiveBpm : (song.lastWrapUp?.bpm || song.defaultBpm || 80)
+    const unit = findUnitByAnchor(state.logicalUnits, state.activeAnchor || song.lastAnchor)
+    const where = unit ? `第 ${unit.displayPageNum}/${unit.totalDisplayPages} 页` : '当前谱面位置'
+    els.wrapUpSummary.textContent = `锚定位置：${where} · 将同步更新续练胶囊（不编造掌握度评分）`
+    els.wrapUpBpmInput.value = String(curBpm)
+    els.wrapUpRepsInput.value = String(Math.max(snap.loopCompletedCount || 0, song.lastWrapUp?.completedReps || 3))
+    els.wrapUpFocusInput.value = song.lastWrapUp?.nextFocus || ''
+    els.wrapUpModal.hidden = false
+    els.wrapUpFocusInput.focus()
+  }
+
+  function closeWrapUpModal(): void {
+    els.wrapUpModal.hidden = true
+  }
+
+  function commitWrapUpModal(): void {
+    if (!hasSongs()) return
+    const song = currentSong()
+    const snap = playback.getSnapshot()
+    const anchor = captureAndRecordCurrentAnchor(false) || state.activeAnchor || song.lastAnchor || {
+      songId: song.id,
+      pageId: song.pages[0]?.id || 'page-1',
+      relY: 0,
+      relX: 0.5,
+    }
+    const bpm = Math.max(40, Math.min(240, Number(els.wrapUpBpmInput.value) || song.defaultBpm || 80))
+    const reps = Math.max(0, Math.floor(Number(els.wrapUpRepsInput.value) || 0))
+    const nextFocus = els.wrapUpFocusInput.value.trim()
+    const ratio = snap.activePageId ? snap.speedRatio : Number((bpm / Math.max(40, song.defaultBpm || 80)).toFixed(2))
+    saveSessionWrapUp(song, { anchor, bpm, speedRatio: ratio, completedReps: reps, nextFocus })
+    saveSongs()
+    updateResumeCapsule()
+    closeWrapUpModal()
+    setStatus(`收尾已记下（${bpm} BPM · ${reps} 遍），下次可一键续练`)
   }
 
   function setSong(song: SongDocument): void {
@@ -1974,13 +2293,17 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       const song = state.songs.find((e) => e.id === item.songId)
       if (song) song.pages.splice(Math.min(item.index ?? song.pages.length, song.pages.length), 0, item.page)
     }
-    if (item.kind === 'song' && item.song) state.songs.unshift(item.song)
+    if (item.kind === 'song' && item.song) {
+      state.songs.unshift(item.song)
+      state.currentSongId = item.song.id
+    }
     state.trash = state.trash.filter((e) => e.id !== id)
     saveSongs()
+    if (hasSongs()) setSong(currentSong())
     renderLibrary()
     renderTrash()
-    void renderSong(currentSong())
-    setStatus('已恢复')
+    void renderSong(currentSong(), true)
+    setStatus('已撤销删除并恢复')
   }
 
   async function purgeTrash(id: string): Promise<void> {
@@ -2000,11 +2323,18 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   }
 
   function renderLibrary(): void {
+    const hasAny = hasSongs()
     const current = currentSong()
-    els.clearCover.hidden = !current.coverBlobId
+    els.clearCover.hidden = !hasAny || !current.coverBlobId
+    els.songMeta.hidden = !hasAny
+    els.pageManager.hidden = !hasAny
+    els.restoreSampleBtn.hidden = state.songs.some((s) => s.isSample)
+    els.deleteSong.disabled = !hasAny
+    els.renameSong.disabled = !hasAny
+    els.exportZip.disabled = !hasAny
     const recentSongs = [...state.songs].sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0)).slice(0, 3)
 
-    els.recentStrip.innerHTML = `
+    els.recentStrip.innerHTML = recentSongs.length ? `
       <div class="recent-strip-head"><strong>最近打开</strong><span>${recentSongs.length} 首</span></div>
       <div class="recent-strip-list">
         ${recentSongs.map((song) => `
@@ -2015,7 +2345,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
           </button>
         `).join('')}
       </div>
-    `
+    ` : ''
     els.recentStrip.querySelectorAll<HTMLButtonElement>('[data-recent-song]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const song = state.songs.find((item) => item.id === btn.dataset.recentSong)
@@ -2041,17 +2371,57 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
 
     revokeThumbnailUrls()
     const songs = filterLibrarySongs(state.songs, state.libraryQuery, state.libraryFilter, state.libraryTag)
+    const userSongs = songs.filter((s) => !s.isSample)
+    const sampleSongs = songs.filter((s) => s.isSample)
 
-    els.libraryList.innerHTML = songs.map((song) => `
-      <button type="button" class="library-item ${song.id === current.id ? 'active' : ''}" data-song-id="${escapeHtml(song.id)}">
-        <span class="library-thumb" data-song-thumb="${escapeHtml(song.id)}"><span>${song.favorite ? ICONS.starFilled : ICONS.music}</span></span>
-        <span class="library-copy">
-          <strong>${escapeHtml(song.title)}</strong>
-          <small>${countSongLogicalPages(song.pages)} 页 · ${escapeHtml(song.tuning || 'Standard')}${song.capo ? ` · Capo ${song.capo}` : ''} · ${song.defaultBpm || 90} BPM${song.tags?.length ? ` · ${escapeHtml(song.tags.slice(0, 2).join('/'))}` : ''}${song.markers.length ? ` · ${song.markers.length} 标记` : ''}</small>
-        </span>
-        <span class="library-arrow">${ICONS.chevronRight}</span>
-      </button>
-    `).join('') || '<div class="library-empty">没有找到匹配曲目</div>'
+    const renderSongCard = (song: SongDocument): string => {
+      const ver = summarizeSongVersion(song, state.songs)
+      return `
+        <button type="button" class="library-item ${song.id === current.id ? 'active' : ''}" data-song-id="${escapeHtml(song.id)}">
+          <span class="library-thumb" data-song-thumb="${escapeHtml(song.id)}"><span>${song.favorite ? ICONS.starFilled : ICONS.music}</span></span>
+          <span class="library-copy">
+            <strong>${escapeHtml(song.title)}${song.isSample ? '<span class="song-badge-sample">示例</span>' : ''}</strong>
+            <small>${escapeHtml(ver.compactLine)} · ${song.defaultBpm || 80} BPM${song.markers.length ? ` · ${song.markers.length} 标记` : ''}</small>
+          </span>
+          <span class="library-arrow">${ICONS.chevronRight}</span>
+        </button>
+      `
+    }
+
+    if (!state.songs.length) {
+      els.libraryList.innerHTML = `
+        <div class="library-empty">
+          <div>曲库当前为空，可直接导入谱子或恢复内置原创示例练习。</div>
+          <button type="button" class="library-empty-btn" data-empty-restore-sample>一键恢复示例练习</button>
+        </div>
+      `
+      els.libraryList.querySelector('[data-empty-restore-sample]')?.addEventListener('click', restoreSampleNow)
+    } else if (!songs.length) {
+      els.libraryList.innerHTML = `
+        <div class="library-empty">
+          <div>未找到「${escapeHtml(state.libraryQuery || state.libraryTag || '当前筛选')}」相关曲目</div>
+          <button type="button" class="library-empty-btn" data-clear-library-filter>清空搜索与筛选</button>
+        </div>
+      `
+      els.libraryList.querySelector('[data-clear-library-filter]')?.addEventListener('click', () => {
+        state.libraryQuery = ''
+        state.libraryFilter = 'all'
+        state.libraryTag = null
+        els.librarySearch.value = ''
+        renderLibrary()
+      })
+    } else {
+      const blocks: string[] = []
+      if (userSongs.length) {
+        if (sampleSongs.length) blocks.push(`<div class="library-group-label">我的曲库（${userSongs.length}）</div>`)
+        blocks.push(...userSongs.map(renderSongCard))
+      }
+      if (sampleSongs.length) {
+        blocks.push('<div class="library-group-label">内置示例练习（与个人曲库分离）</div>')
+        blocks.push(...sampleSongs.map(renderSongCard))
+      }
+      els.libraryList.innerHTML = blocks.join('')
+    }
 
     els.libraryList.querySelectorAll<HTMLButtonElement>('[data-song-id]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -2062,6 +2432,13 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         await renderSong(song, true)
       })
     })
+
+    if (!hasAny) {
+      els.pageManager.innerHTML = ''
+      els.library.querySelectorAll<HTMLButtonElement>('[data-library-filter]').forEach((btn) => btn.classList.toggle('active', btn.dataset.libraryFilter === state.libraryFilter))
+      renderTrash()
+      return
+    }
 
     els.pageManager.innerHTML = `
       <div class="page-manager-head">
@@ -2153,8 +2530,9 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     if (!window.confirm('移到最近删除？')) return
     const result = removeSongPageSafely(song, pageId)
     if (!result) return
+    const trashId = uid('trash')
     state.trash.unshift({
-      id: uid('trash'),
+      id: trashId,
       kind: 'page',
       songId: song.id,
       page: result.removedPage,
@@ -2164,21 +2542,23 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     saveSongs()
     renderLibrary()
     void renderSong(song)
-    setStatus('谱页已移到最近删除')
+    setStatus('谱页已移到最近删除', false, trashId)
   }
 
   function deleteCurrentSong(): void {
+    if (!hasSongs()) return
     const song = currentSong()
-    if (state.songs.length <= 1) { setStatus('至少保留一首曲目', true); return }
-    if (!window.confirm('移到最近删除？')) return
-    state.trash.unshift({ id: uid('trash'), kind: 'song', song: { ...song, pages: song.pages.map((p) => ({ ...p })) }, deletedAt: Date.now() })
+    if (!window.confirm(`将《${song.title}》移到最近删除？可随时撤销或恢复`)) return
+    const trashId = uid('trash')
+    state.trash.unshift({ id: trashId, kind: 'song', song: { ...song, pages: song.pages.map((p) => ({ ...p })) }, deletedAt: Date.now() })
     state.songs = state.songs.filter((item) => item.id !== song.id)
-    state.currentSongId = state.songs[0].id
+    if (song.isSample) storage.setItem(STORAGE_KEYS.sampleDismissed, '1')
+    state.currentSongId = state.songs[0]?.id || ''
     saveSongs()
     renderLibrary()
-    setSong(currentSong())
+    if (hasSongs()) setSong(currentSong())
     void renderSong(currentSong(), true)
-    setStatus('曲目已移到最近删除')
+    setStatus(`已将《${song.title}》移到最近删除`, false, trashId)
   }
 
   function openImportPreview(files: File[]): void {
@@ -2655,6 +3035,58 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     els.themeToggleLabel.textContent = `主题：${THEME_LABELS[next]}`
     setStatus(`已切换为${THEME_LABELS[next]}`)
   })
+  els.fontScaleToggle.addEventListener('click', () => {
+    const next: FontScaleMode = state.fontScale === 'large' ? 'standard' : 'large'
+    applyFontScale(next)
+    els.fontScaleToggleLabel.textContent = `字号：${next === 'large' ? '大字' : '标准'}`
+    setStatus(next === 'large' ? '已开启大字模式' : '已恢复标准字号')
+  })
+  root.querySelectorAll<HTMLButtonElement>('[data-theme-choice]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.themeChoice as ThemeMode
+      if (!VALID_THEMES.includes(next)) return
+      applyTheme(next)
+      els.themeToggleLabel.textContent = `主题：${THEME_LABELS[next]}`
+      setStatus(`已切换为${THEME_LABELS[next]}`)
+    })
+  })
+  root.querySelectorAll<HTMLButtonElement>('[data-font-scale-choice]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.fontScaleChoice as FontScaleMode
+      if (!VALID_FONT_SCALES.includes(next)) return
+      applyFontScale(next)
+      els.fontScaleToggleLabel.textContent = `字号：${next === 'large' ? '大字' : '标准'}`
+      setStatus(next === 'large' ? '已开启大字模式' : '已恢复标准字号')
+    })
+  })
+  els.restoreSampleBtn.addEventListener('click', restoreSampleNow)
+  els.toggleSampleGuideBtn.addEventListener('click', () => {
+    state.sampleGuideExpanded = !state.sampleGuideExpanded
+    renderSampleGuideBar()
+  })
+  q('#dismissSampleBtn').addEventListener('click', dismissSampleNow)
+  q('#sampleSkipFromBodyBtn').addEventListener('click', dismissSampleNow)
+  q('#sampleStartSlowBtn').addEventListener('click', () => {
+    playback.setSpeedRatio(0.75)
+    playback.setCountIn(true)
+    playback.setLoopRange(1, 4, true)
+    setPracticePanelOpen(true)
+    setStatus('已设为 0.75×（60 BPM）+ 预备拍 + 第 1–4 小节循环，点播放即可开练')
+  })
+  q('#sampleOpenWrapUpBtn').addEventListener('click', openWrapUpModal)
+  q('#openWrapUpBtn').addEventListener('click', openWrapUpModal)
+  q('#openWrapUpFromToolsBtn').addEventListener('click', () => { setToolsPanelOpen(false); openWrapUpModal() })
+  q('#cancelWrapUp').addEventListener('click', closeWrapUpModal)
+  q('#cancelWrapUpBottom').addEventListener('click', closeWrapUpModal)
+  q('#saveWrapUpButton').addEventListener('click', commitWrapUpModal)
+  els.statusUndoBtn.addEventListener('click', () => {
+    if (state.undoTrashId) {
+      const id = state.undoTrashId
+      state.undoTrashId = null
+      els.statusUndoBtn.hidden = true
+      restoreTrash(id)
+    }
+  })
   els.immersive.addEventListener('click', () => { closeLibrary(); setImmersive(!state.immersive) })
   els.quickImmersiveBtn.addEventListener('click', () => setImmersive(!state.immersive))
   els.exitImmersiveBtn.addEventListener('click', () => setImmersive(false))
@@ -2839,16 +3271,19 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   els.scroll.addEventListener('touchend', handleLandscapeSwipe, { passive: true })
   els.noteEditor.addEventListener('input', saveNote)
 
-  for (const field of [els.author, els.tuning, els.capo, els.defaultBpm, els.tagsInput]) {
+  for (const field of [els.versionLabel, els.author, els.tuning, els.capo, els.defaultBpm, els.tagsInput]) {
     field.addEventListener('input', () => {
+      if (!hasSongs()) return
       const song = currentSong()
+      song.versionLabel = els.versionLabel.value.trim() || undefined
       song.author = els.author.value
-      song.tuning = els.tuning.value
+      song.tuning = els.tuning.value.trim()
       song.capo = Math.max(0, Math.min(24, Number(els.capo.value) || 0))
-      song.defaultBpm = Math.max(40, Math.min(240, Number(els.defaultBpm.value) || 90))
+      song.defaultBpm = Math.max(40, Math.min(240, Number(els.defaultBpm.value) || 80))
       song.tags = parseTagsInput(els.tagsInput.value)
       song.updatedAt = Date.now()
       saveSongs()
+      setTitle(song.title)
       renderLibrary()
     })
   }
@@ -2913,9 +3348,15 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   }
   window.addEventListener('android-incoming-file', openIncomingAndroidFile)
 
+  const onOffline = () => setStatus('当前离线：本地曲库、标注与播放均可正常使用')
+  const onOnline = () => setStatus('网络已恢复，曲库始终离线保存在本机')
+  window.addEventListener('offline', onOffline)
+  window.addEventListener('online', onOnline)
+
   // Android back key hierarchy: immersive mode FIRST, then modals/tools/practice/drawers
   window.handleAndroidBack = () => {
     if (state.immersive) { setImmersive(false); return true }
+    if (!els.wrapUpModal.hidden) { closeWrapUpModal(); return true }
     if (!els.markerModal.hidden) { closeMarkerModal(); return true }
     if (!els.importModal.hidden) { closeImportPreview(); return true }
     if (!els.newSongModal.hidden) { closeNewSong(); return true }
@@ -2929,7 +3370,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   syncOrientationClass()
   saveSongs()
   renderLibrary()
-  setSong(currentSong())
+  if (hasSongs()) setSong(currentSong())
   void cleanupExpiredTrashAndOrphans()
   void renderSong(currentSong()).then(hideBootFallback).catch(hideBootFallback)
   window.setTimeout(openIncomingAndroidFile, 300)
@@ -2942,6 +3383,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       logicalUnits: [...state.logicalUnits],
       songs: state.songs,
       theme: state.theme,
+      fontScale: state.fontScale,
       immersive: state.immersive,
       readingMode: currentSong().readingMode,
       zoomScale: currentSong().zoomScale,
@@ -2961,6 +3403,17 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     setZoomScale,
     setReadingMode,
     setImmersive,
+    setTheme: (theme: ThemeMode) => {
+      applyTheme(theme)
+      els.themeToggleLabel.textContent = `主题：${THEME_LABELS[theme]}`
+    },
+    setFontScale: (scale: FontScaleMode) => {
+      applyFontScale(scale)
+      els.fontScaleToggleLabel.textContent = `字号：${scale === 'large' ? '大字' : '标准'}`
+    },
+    dismissSample: dismissSampleNow,
+    restoreSample: restoreSampleNow,
+    openWrapUpModal,
     setPracticePanelOpen,
     switchPlaybackTarget,
     exportCurrentSongBytes: async () => {
@@ -3000,6 +3453,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       window.removeEventListener('pagehide', onPageHide)
       window.removeEventListener('android-export-result', onAndroidExportResult)
       window.removeEventListener('android-incoming-file', openIncomingAndroidFile)
+      window.removeEventListener('offline', onOffline)
+      window.removeEventListener('online', onOnline)
     },
   }
   window.__juitarWorkspace = handle

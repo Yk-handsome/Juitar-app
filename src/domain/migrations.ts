@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SAMPLE_GUIDE,
   SCHEMA_VERSION,
   STORAGE_KEYS,
   clamp01,
@@ -8,7 +9,9 @@ import {
   type PageSourceKind,
   type PracticeSegment,
   type RelativeAnchor,
+  type SampleGuide,
   type ScorePage,
+  type SessionWrapUp,
   type SongDocument,
   type SongResumeState,
   type TrashEntry,
@@ -155,6 +158,34 @@ function normalizeResume(raw: unknown, songId: string, fallbackPageId: string | 
   }
 }
 
+function normalizeSampleGuide(raw: unknown, isSample: boolean): SampleGuide | undefined {
+  if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>
+    return {
+      goal: typeof rec.goal === 'string' && rec.goal ? rec.goal : DEFAULT_SAMPLE_GUIDE.goal,
+      fingering: typeof rec.fingering === 'string' && rec.fingering ? rec.fingering : DEFAULT_SAMPLE_GUIDE.fingering,
+      steps: typeof rec.steps === 'string' && rec.steps ? rec.steps : DEFAULT_SAMPLE_GUIDE.steps,
+      selfCheck: typeof rec.selfCheck === 'string' && rec.selfCheck ? rec.selfCheck : DEFAULT_SAMPLE_GUIDE.selfCheck,
+    }
+  }
+  return isSample ? { ...DEFAULT_SAMPLE_GUIDE } : undefined
+}
+
+function normalizeWrapUp(raw: unknown, songId: string, fallbackPageId: string | null, defaultBpm: number): SessionWrapUp | null {
+  if (!raw || typeof raw !== 'object') return null
+  const rec = raw as Record<string, unknown>
+  const anchor = normalizeAnchor(rec.anchor, songId, fallbackPageId)
+  if (!anchor) return null
+  return {
+    anchor,
+    bpm: Math.max(40, Math.min(240, Number(rec.bpm) || defaultBpm)),
+    speedRatio: Number.isFinite(Number(rec.speedRatio)) && Number(rec.speedRatio) > 0 ? Number(rec.speedRatio) : 1,
+    completedReps: Math.max(0, Math.floor(Number(rec.completedReps) || 0)),
+    nextFocus: typeof rec.nextFocus === 'string' ? rec.nextFocus : '',
+    recordedAt: Number(rec.recordedAt) || Date.now(),
+  }
+}
+
 export function normalizeSongDocument(raw: unknown, now = Date.now()): SongDocument {
   const input = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const id = typeof input.id === 'string' && input.id ? input.id : `song-${now.toString(36)}`
@@ -178,6 +209,10 @@ export function normalizeSongDocument(raw: unknown, now = Date.now()): SongDocum
   const rawZoom = Number(input.zoomScale ?? input.imageScale ?? 1)
   const zoomScale = Math.max(1, Math.min(2.5, Number.isFinite(rawZoom) ? rawZoom : 1))
   const runwayEnabled = input.runwayEnabled === undefined ? true : Boolean(input.runwayEnabled)
+  const isSample = Boolean(input.isSample) || id === 'song-default'
+  const versionLabel = typeof input.versionLabel === 'string' ? input.versionLabel.trim() : ''
+  const sampleGuide = normalizeSampleGuide(input.sampleGuide, isSample)
+  const lastWrapUp = normalizeWrapUp(input.lastWrapUp, id, lastPageId, defaultBpm)
 
   return {
     schemaVersion: SCHEMA_VERSION,
@@ -185,9 +220,13 @@ export function normalizeSongDocument(raw: unknown, now = Date.now()): SongDocum
     title: typeof input.title === 'string' && input.title.trim() ? input.title : '未命名曲目',
     author: typeof input.author === 'string' ? input.author : '',
     tags,
-    tuning: typeof input.tuning === 'string' && input.tuning ? input.tuning : 'Standard',
+    tuning: typeof input.tuning === 'string' ? input.tuning.trim() : 'Standard',
     capo: Math.max(0, Math.min(24, Number(input.capo) || 0)),
     defaultBpm,
+    versionLabel: versionLabel || undefined,
+    isSample: isSample || undefined,
+    sampleGuide,
+    lastWrapUp,
     favorite: Boolean(input.favorite),
     imageScale: Math.max(1, Math.min(3.5, Number(input.imageScale) || zoomScale)),
     zoomScale,
@@ -239,9 +278,12 @@ export function migrateLibraryFromStorage(storage: Storage, now = Date.now()): M
     backupCreated = true
   }
 
+  const sampleDismissed = storage.getItem(STORAGE_KEYS.sampleDismissed) === '1'
   let songs: SongDocument[]
   if (Array.isArray(parsedSongs) && parsedSongs.length > 0) {
     songs = parsedSongs.map((item) => normalizeSongDocument(item, now))
+  } else if (Array.isArray(parsedSongs) && parsedSongs.length === 0 && sampleDismissed) {
+    songs = []
   } else if (Array.isArray(parsedLegacy) && parsedLegacy.length > 0) {
     songs = parsedLegacy.map((item) => {
       const legacyId = String(item.id || now.toString(36))
@@ -263,7 +305,7 @@ export function migrateLibraryFromStorage(storage: Storage, now = Date.now()): M
       )
     })
   } else {
-    songs = [createDefaultSong(now)]
+    songs = sampleDismissed ? [] : [createDefaultSong(now)]
   }
 
   const trashCutoff = now - TRASH_RETENTION_MS
@@ -274,7 +316,7 @@ export function migrateLibraryFromStorage(storage: Storage, now = Date.now()): M
   const currentSongId =
     storedCurrentSongId && songs.some((song) => song.id === storedCurrentSongId)
       ? storedCurrentSongId
-      : songs[0].id
+      : (songs[0]?.id || '')
 
   storage.setItem(STORAGE_KEYS.songs, JSON.stringify(songs))
   storage.setItem(STORAGE_KEYS.currentSong, currentSongId)
