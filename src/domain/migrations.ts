@@ -106,6 +106,7 @@ function normalizeMarkers(raw: unknown, songId: string, fallbackPageId: string |
       label: typeof rec.label === 'string' && rec.label ? rec.label : '标记位置',
       note: typeof rec.note === 'string' ? rec.note : '',
       bpm: Number.isFinite(Number(rec.bpm)) && Number(rec.bpm) > 0 ? Number(rec.bpm) : undefined,
+      practiceHits: Math.max(1, Math.floor(Number(rec.practiceHits) || 1)),
       createdAt: Number(rec.createdAt) || now,
       updatedAt: Number(rec.updatedAt) || now,
     })
@@ -170,16 +171,28 @@ export function normalizeSongDocument(raw: unknown, now = Date.now()): SongDocum
   const segments = normalizeSegments(input.segments, id, lastPageId, defaultBpm)
   const resume = normalizeResume(input.resume, id, lastPageId, defaultBpm)
 
+  const tags = Array.isArray(input.tags)
+    ? Array.from(new Set(input.tags.map((t) => String(t).trim()).filter(Boolean)))
+    : []
+  const readingMode = input.readingMode === 'paged' ? 'paged' : 'continuous'
+  const rawZoom = Number(input.zoomScale ?? input.imageScale ?? 1)
+  const zoomScale = Math.max(1, Math.min(2.5, Number.isFinite(rawZoom) ? rawZoom : 1))
+  const runwayEnabled = input.runwayEnabled === undefined ? true : Boolean(input.runwayEnabled)
+
   return {
     schemaVersion: SCHEMA_VERSION,
     id,
     title: typeof input.title === 'string' && input.title.trim() ? input.title : '未命名曲目',
     author: typeof input.author === 'string' ? input.author : '',
+    tags,
     tuning: typeof input.tuning === 'string' && input.tuning ? input.tuning : 'Standard',
     capo: Math.max(0, Math.min(24, Number(input.capo) || 0)),
     defaultBpm,
     favorite: Boolean(input.favorite),
-    imageScale: Math.max(1, Math.min(3.5, Number(input.imageScale) || 1)),
+    imageScale: Math.max(1, Math.min(3.5, Number(input.imageScale) || zoomScale)),
+    zoomScale,
+    readingMode,
+    runwayEnabled,
     note: typeof input.note === 'string' ? input.note : '',
     coverBlobId: typeof input.coverBlobId === 'string' ? input.coverBlobId : null,
     lastPageId,

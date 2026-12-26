@@ -7,6 +7,7 @@ import {
   uid,
   type PageMarker,
   type PageSourceKind,
+  type ReadingMode,
   type RelativeAnchor,
   type ScorePage,
   type SongDocument,
@@ -29,6 +30,22 @@ import {
   computeScrollTopForAnchor,
   measurePageRectsFromDom,
 } from '../services/positionAnchorService'
+import {
+  collectAllTags,
+  computeDifficultyHotspots,
+  filterLibrarySongs,
+  parseTagsInput,
+  removeSongPageSafely,
+  reorderSongPages,
+  sortFilesNaturally,
+} from '../services/pageOrderService'
+import {
+  PdfRenderManager,
+  type PdfDocumentLike,
+  type PdfFrameEntry,
+  type PdfRenderMetrics,
+} from '../services/pdfRenderManager'
+import { AutoScrollController, type AutoScrollSnapshot } from '../services/autoScrollService'
 import { EpochGuard, type EpochToken } from '../services/epochGuard'
 import { createIndexedDbBlobStore, type BlobStoreAdapter } from '../services/blobStore'
 import { ICONS } from '../ui/icons'
@@ -54,17 +71,6 @@ interface AlphaTabGlobal {
 interface FflateGlobal {
   zipSync(files: Record<string, Uint8Array>, options?: { level?: number }): Uint8Array
   unzipSync(data: Uint8Array): Record<string, Uint8Array>
-}
-
-interface PdfPageLike {
-  getViewport(opts: { scale: number }): { width: number; height: number }
-  render(opts: { canvasContext: CanvasRenderingContext2D | null; viewport: { width: number; height: number } }): { promise: Promise<void> }
-}
-
-interface PdfDocumentLike {
-  numPages: number
-  getPage(pageNum: number): Promise<PdfPageLike>
-  destroy(): Promise<void>
 }
 
 export interface PdfJsLike {
@@ -109,10 +115,20 @@ export interface WorkspaceHandle {
     logicalUnits: LogicalPageUnit[]
     songs: SongDocument[]
     theme: ThemeMode
+    immersive: boolean
+    readingMode: ReadingMode
+    zoomScale: number
+    autoScroll: AutoScrollSnapshot
   }
+  getPdfMetrics: () => PdfRenderMetrics | null
   renderCurrentSong: () => Promise<number>
   restoreAnchorNow: (anchor?: RelativeAnchor | null) => boolean
   addMarkerAtCurrentSpot: (note: string, bpm?: number) => PageMarker | null
+  startAutoScroll: (countdownSec?: number) => void
+  stopAutoScroll: () => void
+  setZoomScale: (scale: number) => void
+  setReadingMode: (mode: ReadingMode) => void
+  setImmersive: (enabled: boolean) => void
   destroy: () => void
 }
 
@@ -189,6 +205,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     currentUnitKey: string | null
     activeAnchor: RelativeAnchor | null
     api: AlphaTabApiLike | null
+    pdfManagers: Map<string, PdfRenderManager>
     hasVector: boolean
     bpm: number
     playing: boolean
@@ -199,19 +216,23 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     reimportPageId: string | null
     libraryQuery: string
     libraryFilter: 'all' | 'recent' | 'favorite'
+    libraryTag: string | null
     songModalMode: 'create' | 'rename' | 'rename-page'
     renamePageId: string | null
     wakeLock: { release(): Promise<void> } | null
-    keepAwake: boolean
+    keepAwakeManual: boolean
     immersive: boolean
+    toolsOpen: boolean
     swipeStart: { x: number; y: number } | null
     scrollSaveTimer: number
+    pdfWindowTimer: number
     statusTimer: number
     noteSaveTimer: number
     resizeRestoreTimer: number
     isRestoringAnchor: boolean
     lastViewportW: number
     lastViewportH: number
+    lastAutoScrollTop: number
     pendingMarkerAnchor: RelativeAnchor | null
     editingMarkerId: string | null
   } = {
@@ -222,6 +243,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     currentUnitKey: null,
     activeAnchor: null,
     api: null,
+    pdfManagers: new Map(),
     hasVector: false,
     bpm: 90,
     playing: false,
@@ -232,19 +254,23 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     reimportPageId: null,
     libraryQuery: '',
     libraryFilter: 'all',
+    libraryTag: null,
     songModalMode: 'create',
     renamePageId: null,
     wakeLock: null,
-    keepAwake: false,
+    keepAwakeManual: false,
     immersive: false,
+    toolsOpen: false,
     swipeStart: null,
     scrollSaveTimer: 0,
+    pdfWindowTimer: 0,
     statusTimer: 0,
     noteSaveTimer: 0,
     resizeRestoreTimer: 0,
     isRestoringAnchor: false,
     lastViewportW: 0,
     lastViewportH: 0,
+    lastAutoScrollTop: 0,
     pendingMarkerAnchor: null,
     editingMarkerId: null,
   }
@@ -283,15 +309,55 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         </button>
       </div>
 
+      <div class="autoscroll-bar" id="autoScrollBanner" hidden>
+        <span class="autoscroll-status" id="autoScrollStatusText"></span>
+        <div class="autoscroll-controls">
+          <button type="button" class="as-btn" id="asSpeedDown" aria-label="减慢滚谱">-</button>
+          <span class="as-speed" id="asSpeedLabel">36</span>
+          <button type="button" class="as-btn" id="asSpeedUp" aria-label="加快滚谱">+</button>
+          <button type="button" class="as-btn as-primary" id="autoScrollPauseBtn" hidden>暂停</button>
+          <button type="button" class="as-btn as-primary" id="autoScrollResumeBtn" hidden>继续滚谱</button>
+          <button type="button" class="as-btn" id="autoScrollStopBtn">停止</button>
+        </div>
+      </div>
+
       <main class="score-main" id="scoreMain">
         <div class="score-scroll" id="scoreScroll">
           <div class="score-host" id="scoreHost" aria-live="polite"></div>
         </div>
+        <aside class="heatmap-rail" id="heatmapRail" aria-label="难点热区回放" hidden></aside>
         <div class="score-status" id="scoreStatus" role="status" aria-live="polite"></div>
         <button type="button" class="exit-immersive-btn" id="exitImmersiveButton" aria-label="退出沉浸模式" hidden>
           ${ICONS.exitFullscreen}<span>退出沉浸</span>
         </button>
       </main>
+
+      <button type="button" class="page-turn-runway" id="pageTurnRunway" aria-label="翻页预备跑道：点按进入下一页" hidden>
+        <span class="runway-tag">下一页预备</span>
+        <span class="runway-preview" id="runwayPreviewText"></span>
+        <span class="runway-cta">点按翻页 ›</span>
+      </button>
+
+      <div class="reader-tools-panel" id="readerToolsPanel" hidden>
+        <div class="tools-row">
+          <button type="button" class="tool-chip tool-accent" id="autoScrollToggleBtn">${ICONS.autoScroll}<span>倒数滚谱</span></button>
+          <button type="button" class="tool-chip" id="quickImmersiveBtn">${ICONS.fullscreen}<span>沉浸演出</span></button>
+          <button type="button" class="tool-chip" id="readingModeToggle">${ICONS.continuous}<span id="readingModeLabel">连续阅读</span></button>
+          <button type="button" class="tool-chip" id="runwayToggleBtn"><span>翻页跑道：开</span></button>
+        </div>
+        <div class="tools-row">
+          <div class="zoom-group" role="group" aria-label="谱面缩放">
+            <button type="button" class="tool-chip" id="zoomOutBtn" aria-label="缩小谱面">${ICONS.zoomOut}</button>
+            <button type="button" class="tool-chip" id="zoomResetBtn" aria-label="恢复适宽">100% 适宽</button>
+            <button type="button" class="tool-chip" id="zoomInBtn" aria-label="放大谱面">${ICONS.zoomIn}</button>
+          </div>
+          <div class="speed-group" role="group" aria-label="滚谱速度">
+            <button type="button" class="tool-chip" id="scrollSpeedDown" aria-label="减慢滚谱速度">-6</button>
+            <span class="speed-readout" id="toolsSpeedReadout">36 px/s</span>
+            <button type="button" class="tool-chip" id="scrollSpeedUp" aria-label="加快滚谱速度">+6</button>
+          </div>
+        </div>
+      </div>
 
       <footer class="stand-dock" id="standDock" aria-label="谱架底栏">
         <button type="button" class="dock-btn dock-landscape-only" id="landscapeLibraryBtn" aria-label="打开谱夹">${ICONS.library}</button>
@@ -311,6 +377,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         <div class="dock-actions">
           <button type="button" class="dock-btn dock-accent-btn" id="addMarkerButton" aria-label="在当前位置添加标记">${ICONS.marker}<span>标记</span></button>
           <button type="button" class="dock-btn" id="noteFab" aria-label="打开笔记与标记列表">${ICONS.note}<span>笔记</span></button>
+          <button type="button" class="dock-btn" id="readerToolsBtn" aria-label="阅读与 hands-free 工具" aria-expanded="false">${ICONS.sliders}</button>
           <button type="button" class="dock-btn dock-landscape-only" id="landscapeImportBtn" aria-label="导入谱页">${ICONS.plus}</button>
         </div>
       </footer>
@@ -325,11 +392,12 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         <button type="button" class="new-song-button" id="newSongButton">${ICONS.plus}<span>新建曲子</span></button>
         <section class="recent-strip" id="recentStrip"></section>
         <div class="library-tools">
-          <input id="librarySearch" type="search" placeholder="搜索曲目、作者或调弦" />
+          <input id="librarySearch" type="search" placeholder="搜索曲目、作者、调弦或标签" />
           <button type="button" data-library-filter="all" class="active">全部</button>
           <button type="button" data-library-filter="recent">最近</button>
           <button type="button" data-library-filter="favorite">收藏</button>
         </div>
+        <div class="library-tag-strip" id="libraryTagStrip"></div>
         <p class="drawer-hint">打开即回到上次锚点位置，所有修改本地离线保存。</p>
         <div class="library-list" id="libraryList"></div>
         <section class="song-meta" id="songMeta">
@@ -339,6 +407,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
             <label>调弦<input id="songTuning" placeholder="Standard" /></label>
             <label>变调夹<input id="songCapo" type="number" min="0" max="24" /></label>
             <label>默认 BPM<input id="songDefaultBpm" type="number" min="40" max="240" /></label>
+            <label class="song-tags-field">标签（逗号分隔）<input id="songTags" placeholder="例如：指弹, 演出, 慢练" /></label>
           </div>
         </section>
         <section class="page-manager" id="pageManager"></section>
@@ -439,16 +508,37 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   }
 
   const els = {
+    shell: q<HTMLElement>('#juitarShell'),
     title: q<HTMLElement>('#songTitle'),
     noteTitle: q<HTMLElement>('#noteSongTitle'),
     scoreMain: q<HTMLElement>('#scoreMain'),
     scroll: q<HTMLElement>('#scoreScroll'),
     host: q<HTMLElement>('#scoreHost'),
+    heatmapRail: q<HTMLElement>('#heatmapRail'),
     status: q<HTMLElement>('#scoreStatus'),
     resumeBar: q<HTMLElement>('#resumeCapsuleBar'),
     resumeBtn: q<HTMLButtonElement>('#resumeCapsuleBtn'),
     resumeText: q<HTMLElement>('#resumeCapsuleText'),
     landscapeResumeBtn: q<HTMLButtonElement>('#landscapeResumeBtn'),
+    autoScrollBanner: q<HTMLElement>('#autoScrollBanner'),
+    autoScrollStatusText: q<HTMLElement>('#autoScrollStatusText'),
+    asSpeedLabel: q<HTMLElement>('#asSpeedLabel'),
+    autoScrollPauseBtn: q<HTMLButtonElement>('#autoScrollPauseBtn'),
+    autoScrollResumeBtn: q<HTMLButtonElement>('#autoScrollResumeBtn'),
+    autoScrollStopBtn: q<HTMLButtonElement>('#autoScrollStopBtn'),
+    pageTurnRunway: q<HTMLButtonElement>('#pageTurnRunway'),
+    runwayPreviewText: q<HTMLElement>('#runwayPreviewText'),
+    readerToolsPanel: q<HTMLElement>('#readerToolsPanel'),
+    readerToolsBtn: q<HTMLButtonElement>('#readerToolsBtn'),
+    autoScrollToggleBtn: q<HTMLButtonElement>('#autoScrollToggleBtn'),
+    quickImmersiveBtn: q<HTMLButtonElement>('#quickImmersiveBtn'),
+    readingModeToggle: q<HTMLButtonElement>('#readingModeToggle'),
+    readingModeLabel: q<HTMLElement>('#readingModeLabel'),
+    runwayToggleBtn: q<HTMLButtonElement>('#runwayToggleBtn'),
+    zoomOutBtn: q<HTMLButtonElement>('#zoomOutBtn'),
+    zoomResetBtn: q<HTMLButtonElement>('#zoomResetBtn'),
+    zoomInBtn: q<HTMLButtonElement>('#zoomInBtn'),
+    toolsSpeedReadout: q<HTMLElement>('#toolsSpeedReadout'),
     exitImmersiveBtn: q<HTMLButtonElement>('#exitImmersiveButton'),
     standDock: q<HTMLElement>('#standDock'),
     file: q<HTMLInputElement>('#fileInput'),
@@ -466,12 +556,14 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     scrim: q<HTMLElement>('#drawerScrim'),
     library: q<HTMLElement>('#libraryDrawer'),
     libraryList: q<HTMLElement>('#libraryList'),
+    libraryTagStrip: q<HTMLElement>('#libraryTagStrip'),
     recentStrip: q<HTMLElement>('#recentStrip'),
     librarySearch: q<HTMLInputElement>('#librarySearch'),
     author: q<HTMLInputElement>('#songAuthor'),
     tuning: q<HTMLInputElement>('#songTuning'),
     capo: q<HTMLInputElement>('#songCapo'),
     defaultBpm: q<HTMLInputElement>('#songDefaultBpm'),
+    tagsInput: q<HTMLInputElement>('#songTags'),
     pageManager: q<HTMLElement>('#pageManager'),
     trashPanel: q<HTMLElement>('#trashPanel'),
     themeToggle: q<HTMLButtonElement>('#themeToggleButton'),
@@ -535,6 +627,176 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     document.title = `Juitar · ${title}`
   }
 
+  async function applyKeepAwake(desired: boolean): Promise<void> {
+    if (desired) {
+      window.JuitarAndroid?.setKeepScreenOn?.(true)
+      const nav = navigator as Navigator & { wakeLock?: { request(type: 'screen'): Promise<{ release(): Promise<void> }> } }
+      if (!state.wakeLock && nav.wakeLock) {
+        try {
+          state.wakeLock = await nav.wakeLock.request('screen')
+        } catch { /* ignore unsupported/hidden wakeLock */ }
+      }
+      return
+    }
+    if (state.keepAwakeManual) return
+    window.JuitarAndroid?.setKeepScreenOn?.(false)
+    if (state.wakeLock) {
+      await state.wakeLock.release().catch(() => {})
+      state.wakeLock = null
+    }
+  }
+
+  const autoScroll = new AutoScrollController({
+    getScrollPosition: () => ({
+      scrollTop: els.scroll.scrollTop,
+      maxScrollTop: Math.max(0, els.scroll.scrollHeight - els.scroll.clientHeight),
+    }),
+    applyScrollTop: (nextTop) => {
+      state.lastAutoScrollTop = nextTop
+      els.scroll.scrollTop = nextTop
+    },
+    onStateChange: (snapshot) => {
+      syncAutoScrollUi(snapshot)
+    },
+    onWakeLockHint: (keep) => {
+      void applyKeepAwake(keep || state.keepAwakeManual)
+    },
+  })
+
+  function syncAutoScrollUi(snapshot: AutoScrollSnapshot): void {
+    els.asSpeedLabel.textContent = String(snapshot.speedPxPerSec)
+    els.toolsSpeedReadout.textContent = `${snapshot.speedPxPerSec} px/s`
+    if (snapshot.phase === 'idle') {
+      els.autoScrollBanner.hidden = true
+      els.autoScrollToggleBtn.classList.remove('active')
+      return
+    }
+    els.autoScrollBanner.hidden = false
+    els.autoScrollToggleBtn.classList.add('active')
+    els.autoScrollPauseBtn.hidden = snapshot.phase !== 'scrolling'
+    els.autoScrollResumeBtn.hidden = !(
+      snapshot.phase === 'paused_user' ||
+      snapshot.phase === 'paused_manual' ||
+      snapshot.phase === 'paused_background'
+    )
+    if (snapshot.phase === 'countdown') {
+      els.autoScrollStatusText.textContent = `拿琴倒数 ${snapshot.countdownRemaining}s`
+    } else if (snapshot.phase === 'scrolling') {
+      els.autoScrollStatusText.textContent = `自动滚谱中 · ${snapshot.speedPxPerSec} px/s`
+    } else if (snapshot.phase === 'paused_user') {
+      els.autoScrollStatusText.textContent = '手动滚动已让位 · 自动滚谱已暂停'
+    } else if (snapshot.phase === 'paused_background') {
+      els.autoScrollStatusText.textContent = '切回前台 · 自动滚谱已暂停'
+    } else if (snapshot.phase === 'paused_manual') {
+      els.autoScrollStatusText.textContent = '自动滚谱已暂停'
+    } else {
+      els.autoScrollStatusText.textContent = '已滚动到谱面末尾'
+    }
+  }
+
+  function setToolsPanelOpen(open: boolean): void {
+    state.toolsOpen = open
+    els.readerToolsPanel.hidden = !open
+    els.readerToolsBtn.setAttribute('aria-expanded', open ? 'true' : 'false')
+    els.readerToolsBtn.classList.toggle('active', open)
+  }
+
+  function applyReadingModeAndZoomUi(): void {
+    const song = currentSong()
+    const isPaged = song.readingMode === 'paged'
+    els.shell.classList.toggle('paged-mode', isPaged)
+    els.readingModeLabel.textContent = isPaged ? '分页阅读' : '连续阅读'
+    els.readingModeToggle.innerHTML = `${isPaged ? ICONS.paged : ICONS.continuous}<span id="readingModeLabel">${isPaged ? '分页阅读' : '连续阅读'}</span>`
+    els.runwayToggleBtn.textContent = `翻页跑道：${song.runwayEnabled ? '开' : '关'}`
+
+    const scale = Math.max(1, Math.min(2.5, Number(song.zoomScale) || 1))
+    els.host.style.setProperty('--zoom-scale', String(scale))
+    els.host.classList.toggle('zoomed', scale > 1.01)
+    els.zoomResetBtn.textContent = scale <= 1.01 ? '100% 适宽' : `${Math.round(scale * 100)}%`
+
+    if (isPaged) {
+      const activeKey = state.currentUnitKey || state.logicalUnits[0]?.unitKey || ''
+      els.host.querySelectorAll<HTMLElement>('.logical-page').forEach((node) => {
+        node.classList.toggle('is-current-page', node.dataset.unitKey === activeKey)
+      })
+    } else {
+      els.host.querySelectorAll<HTMLElement>('.logical-page').forEach((node) => {
+        node.classList.remove('is-current-page')
+      })
+    }
+    updatePageTurnRunway()
+  }
+
+  function updatePageTurnRunway(): void {
+    const song = currentSong()
+    if (!song.runwayEnabled || state.immersive || state.logicalUnits.length <= 1) {
+      els.pageTurnRunway.hidden = true
+      return
+    }
+    const idx = Math.max(0, state.logicalUnits.findIndex((u) => u.unitKey === state.currentUnitKey))
+    const next = state.logicalUnits[idx + 1]
+    if (!next) {
+      els.pageTurnRunway.hidden = true
+      return
+    }
+    // Show runway in paged mode or whenever user has >1 page and runway is enabled (only in paged mode or near page bottom in continuous mode so portrait score area stays >=84%!)
+    if (song.readingMode !== 'paged') {
+      els.pageTurnRunway.hidden = true
+      return
+    }
+    const nextLabel = next.pdfPageNum
+      ? `第 ${next.displayPageNum} / ${next.totalDisplayPages} 页 · PDF #${next.pdfPageNum}`
+      : `第 ${next.displayPageNum} / ${next.totalDisplayPages} 页 · ${next.pageName}`
+    els.runwayPreviewText.textContent = nextLabel
+    els.pageTurnRunway.hidden = false
+  }
+
+  function renderHeatmapRail(): void {
+    const song = currentSong()
+    const hotspots = computeDifficultyHotspots(song, state.logicalUnits)
+    if (!hotspots.length) {
+      els.heatmapRail.hidden = true
+      els.heatmapRail.replaceChildren()
+      return
+    }
+    els.heatmapRail.hidden = false
+    els.heatmapRail.innerHTML = hotspots
+      .map((spot) => `
+        <button
+          type="button"
+          class="heatmap-pip intensity-${spot.intensity}"
+          style="top: ${spot.trackPercent}%"
+          data-hotspot-marker="${escapeHtml(spot.marker.id)}"
+          data-hits="${spot.practiceHits}"
+          aria-label="难点热区：第 ${spot.displayPageNum} 页，${escapeHtml(spot.marker.note || spot.marker.label)}（已回放 ${spot.practiceHits} 次）"
+          title="第 ${spot.displayPageNum} 页 · ${escapeHtml(spot.marker.note || spot.marker.label)}（已练 ${spot.practiceHits} 次）"
+        ></button>
+      `)
+      .join('')
+
+    els.heatmapRail.querySelectorAll<HTMLButtonElement>('[data-hotspot-marker]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const marker = song.markers.find((m) => m.id === btn.dataset.hotspotMarker)
+        if (!marker) return
+        marker.practiceHits = Math.max(1, (marker.practiceHits || 1) + 1)
+        marker.updatedAt = Date.now()
+        song.resume = {
+          anchor: { ...marker.anchor },
+          bpm: marker.bpm || song.defaultBpm,
+          markerId: marker.id,
+          notePreview: marker.note,
+          updatedAt: Date.now(),
+        }
+        saveSongs()
+        restoreAnchorNow(marker.anchor)
+        pulseMarker(marker.id)
+        renderHeatmapRail()
+        updateResumeCapsule()
+        setStatus(`已跳转难点热区（第 ${marker.practiceHits} 次回放）`)
+      })
+    })
+  }
+
   function revokeObjectUrls(): void {
     state.objectUrls.forEach((url) => URL.revokeObjectURL(url))
     state.objectUrls = []
@@ -547,18 +809,17 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
 
   function destroyApi(): void {
     if (state.api && typeof state.api.destroy === 'function') {
-      try {
-        state.api.destroy()
-      } catch {
-        // ignore alphaTab destroy errors during teardown
-      }
+      try { state.api.destroy() } catch { /* ignore */ }
     }
     state.api = null
   }
 
   function clearScore(nextToken: EpochToken): void {
     void nextToken
+    autoScroll.stop()
     destroyApi()
+    for (const mgr of state.pdfManagers.values()) mgr.destroy()
+    state.pdfManagers.clear()
     revokeObjectUrls()
     els.host.replaceChildren()
     els.host.className = 'score-host'
@@ -566,6 +827,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     state.playing = false
     els.player.hidden = true
     els.standDock.classList.remove('has-player')
+    els.heatmapRail.hidden = true
+    els.pageTurnRunway.hidden = true
   }
 
   function updateResumeCapsule(): void {
@@ -598,17 +861,17 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       els.landscapePage.textContent = '0 / 0'
       els.prevPage.disabled = true
       els.nextPage.disabled = true
+      els.pageTurnRunway.hidden = true
       return
     }
-    const activeIndex = Math.max(
-      0,
-      state.logicalUnits.findIndex((u) => u.unitKey === state.currentUnitKey),
-    )
+    const activeIndex = Math.max(0, state.logicalUnits.findIndex((u) => u.unitKey === state.currentUnitKey))
     const displayNum = activeIndex + 1
     els.progress.textContent = formatPageProgress(displayNum, total)
     els.landscapePage.textContent = formatCompactPageProgress(displayNum, total)
     els.prevPage.disabled = activeIndex <= 0
     els.nextPage.disabled = activeIndex >= total - 1
+    if (currentSong().readingMode === 'paged') applyReadingModeAndZoomUi()
+    else updatePageTurnRunway()
   }
 
   function renderMarkersOnScore(): void {
@@ -641,6 +904,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       })
       layer.append(pin)
     }
+    renderHeatmapRail()
   }
 
   function renderMarkerListInDrawer(): void {
@@ -657,10 +921,11 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
           : marker.anchor.pdfPageNum
             ? `第 ${marker.anchor.pdfPageNum} 页 · ${Math.round(marker.anchor.relY * 100)}%`
             : `${Math.round(marker.anchor.relY * 100)}%`
+        const hits = Math.max(1, Number(marker.practiceHits) || 1)
         return `
           <div class="marker-list-item" data-marker-jump="${escapeHtml(marker.id)}">
             <div class="marker-list-copy">
-              <strong>${escapeHtml(where)}${marker.bpm ? ` · ${marker.bpm} BPM` : ''}</strong>
+              <strong>${escapeHtml(where)}${marker.bpm ? ` · ${marker.bpm} BPM` : ''} · 已练 ${hits} 次</strong>
               <p>${escapeHtml(marker.note || marker.label)}</p>
             </div>
             <button type="button" class="marker-list-del" data-marker-delete="${escapeHtml(marker.id)}" aria-label="删除标记">${ICONS.trash}</button>
@@ -674,9 +939,12 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         if ((event.target as HTMLElement).closest('[data-marker-delete]')) return
         const marker = song.markers.find((m) => m.id === row.dataset.markerJump)
         if (!marker) return
+        marker.practiceHits = Math.max(1, (marker.practiceHits || 1) + 1)
+        saveSongs()
         closeNotes()
         restoreAnchorNow(marker.anchor)
         pulseMarker(marker.id)
+        renderHeatmapRail()
       })
     })
     els.markerList.querySelectorAll<HTMLButtonElement>('[data-marker-delete]').forEach((btn) => {
@@ -708,8 +976,53 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     pin.classList.add('pulse')
   }
 
+  function syncVisiblePdfWindows(): void {
+    if (!state.pdfManagers.size) return
+    const scrollRect = els.scroll.getBoundingClientRect()
+    const song = currentSong()
+    for (const [pageId, mgr] of state.pdfManagers.entries()) {
+      const visiblePages: number[] = []
+      if (song.readingMode === 'paged') {
+        const activeUnit = state.logicalUnits.find((u) => u.unitKey === state.currentUnitKey && u.pageId === pageId)
+        if (activeUnit?.pdfPageNum) visiblePages.push(activeUnit.pdfPageNum)
+      } else {
+        const units = els.host.querySelectorAll<HTMLElement>(`.logical-page.pdf-page-unit[data-page-id="${CSS.escape(pageId)}"]`)
+        units.forEach((node) => {
+          const rect = node.getBoundingClientRect()
+          if (rect.bottom >= scrollRect.top - 120 && rect.top <= scrollRect.bottom + 120) {
+            const p = Number(node.dataset.pdfPage)
+            if (Number.isFinite(p) && p >= 1) visiblePages.push(p)
+          }
+        })
+      }
+      if (visiblePages.length) {
+        void mgr.updateVisiblePages(visiblePages)
+      }
+    }
+  }
+
   function captureAndRecordCurrentAnchor(persistImmediately = false): RelativeAnchor | null {
     const song = currentSong()
+    if (song.readingMode === 'paged') {
+      const unit = state.logicalUnits.find((u) => u.unitKey === state.currentUnitKey) || state.logicalUnits[0]
+      if (!unit) return null
+      const anchor: RelativeAnchor = {
+        songId: song.id,
+        pageId: unit.pageId,
+        pdfPageNum: unit.pdfPageNum,
+        relY: state.activeAnchor?.pageId === unit.pageId && state.activeAnchor?.pdfPageNum === unit.pdfPageNum
+          ? state.activeAnchor.relY
+          : 0.5,
+        relX: 0.5,
+      }
+      state.activeAnchor = anchor
+      song.lastAnchor = anchor
+      song.lastPageId = anchor.pageId
+      song.lastPdfPageNum = anchor.pdfPageNum
+      if (persistImmediately) saveSongs()
+      return anchor
+    }
+
     const rects = measurePageRectsFromDom(els.scroll, '.logical-page')
     if (!rects.length) return null
     const captured = captureViewportAnchor(
@@ -729,11 +1042,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
 
     refreshProgressDisplay()
     window.clearTimeout(state.scrollSaveTimer)
-    if (persistImmediately) {
-      saveSongs()
-    } else {
-      state.scrollSaveTimer = window.setTimeout(saveSongs, 240)
-    }
+    if (persistImmediately) saveSongs()
+    else state.scrollSaveTimer = window.setTimeout(saveSongs, 240)
     return captured.anchor
   }
 
@@ -741,6 +1051,23 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     const song = currentSong()
     const anchor = targetAnchor ?? state.activeAnchor ?? song.lastAnchor ?? song.resume?.anchor
     if (!anchor) return false
+
+    const targetUnitKey = makeUnitKey(anchor.pageId, anchor.pdfPageNum)
+    state.activeAnchor = { ...anchor }
+    state.currentUnitKey = targetUnitKey
+    song.lastPageId = anchor.pageId
+    song.lastPdfPageNum = anchor.pdfPageNum
+    song.lastAnchor = { ...anchor }
+
+    if (song.readingMode === 'paged') {
+      applyReadingModeAndZoomUi()
+      els.scroll.scrollTop = 0
+      refreshProgressDisplay()
+      syncVisiblePdfWindows()
+      saveSongs()
+      return true
+    }
+
     const rects = measurePageRectsFromDom(els.scroll, '.logical-page')
     if (!rects.length) return false
 
@@ -754,15 +1081,11 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
 
     state.isRestoringAnchor = true
     els.scroll.scrollTop = targetScrollTop
-    state.activeAnchor = { ...anchor }
-    state.currentUnitKey = makeUnitKey(anchor.pageId, anchor.pdfPageNum)
-    song.lastPageId = anchor.pageId
-    song.lastPdfPageNum = anchor.pdfPageNum
     song.lastScrollTop = targetScrollTop
-    song.lastAnchor = { ...anchor }
     state.lastViewportW = els.scroll.clientWidth
     state.lastViewportH = els.scroll.clientHeight
     refreshProgressDisplay()
+    syncVisiblePdfWindows()
     saveSongs()
 
     requestAnimationFrame(() => {
@@ -801,6 +1124,38 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     })
   }
 
+  function setZoomScale(nextScale: number): void {
+    const song = currentSong()
+    const holdAnchor = state.activeAnchor || captureAndRecordCurrentAnchor(false) || song.lastAnchor
+    const clamped = Math.max(1, Math.min(2.5, Number(nextScale.toFixed(2))))
+    song.zoomScale = clamped
+    song.imageScale = clamped
+    song.updatedAt = Date.now()
+    saveSongs()
+    applyReadingModeAndZoomUi()
+    for (const mgr of state.pdfManagers.values()) {
+      void mgr.setZoomScale(clamped)
+    }
+    if (holdAnchor) {
+      requestAnimationFrame(() => restoreAnchorNow(holdAnchor))
+    }
+    setStatus(clamped <= 1.01 ? '已恢复 100% 适宽' : `谱面缩放 ${Math.round(clamped * 100)}%`)
+  }
+
+  function setReadingMode(mode: ReadingMode): void {
+    const song = currentSong()
+    const holdAnchor = state.activeAnchor || captureAndRecordCurrentAnchor(false) || song.lastAnchor
+    song.readingMode = mode
+    song.updatedAt = Date.now()
+    if (mode === 'paged') autoScroll.stop()
+    saveSongs()
+    applyReadingModeAndZoomUi()
+    if (holdAnchor) {
+      requestAnimationFrame(() => restoreAnchorNow(holdAnchor))
+    }
+    setStatus(mode === 'paged' ? '已切换为分页阅读' : '已切换为连续阅读')
+  }
+
   function addMarkerAtCurrentSpot(note: string, bpm?: number): PageMarker | null {
     const song = currentSong()
     const anchor = state.pendingMarkerAnchor || state.activeAnchor || captureAndRecordCurrentAnchor(true) || (
@@ -827,18 +1182,18 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         existing.note = cleanNote
         existing.bpm = resolvedBpm
         existing.label = label
+        existing.practiceHits = Math.max(1, (existing.practiceHits || 1) + 1)
         existing.updatedAt = now
         savedMarker = existing
       } else {
-        savedMarker = { id: uid('marker'), anchor: { ...anchor }, label, note: cleanNote, bpm: resolvedBpm, createdAt: now, updatedAt: now }
+        savedMarker = { id: uid('marker'), anchor: { ...anchor }, label, note: cleanNote, bpm: resolvedBpm, practiceHits: 1, createdAt: now, updatedAt: now }
         song.markers.unshift(savedMarker)
       }
     } else {
-      savedMarker = { id: uid('marker'), anchor: { ...anchor }, label, note: cleanNote, bpm: resolvedBpm, createdAt: now, updatedAt: now }
+      savedMarker = { id: uid('marker'), anchor: { ...anchor }, label, note: cleanNote, bpm: resolvedBpm, practiceHits: 1, createdAt: now, updatedAt: now }
       song.markers.unshift(savedMarker)
     }
 
-    // Keep song note synced if empty or append concise fingering note when helpful
     if (!song.note.trim()) {
       song.note = `${label}：${cleanNote}`
       els.noteEditor.value = song.note
@@ -862,16 +1217,13 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     renderMarkerListInDrawer()
     updateResumeCapsule()
     pulseMarker(savedMarker.id)
-    setStatus(`已标记 ${label} 并更新续练胶囊`)
+    setStatus(`已标记 ${label} 并更新续练`)
     return savedMarker
   }
 
   function openMarkerModal(anchor?: RelativeAnchor | null, existing?: PageMarker | null): void {
     const resolved = anchor || captureAndRecordCurrentAnchor(false) || state.activeAnchor
-    if (!resolved) {
-      setStatus('当前曲目没有可标记的谱页', true)
-      return
-    }
+    if (!resolved) { setStatus('当前曲目没有可标记的谱页', true); return }
     state.pendingMarkerAnchor = { ...resolved }
     state.editingMarkerId = existing ? existing.id : null
     const unit = findUnitByAnchor(state.logicalUnits, resolved)
@@ -894,56 +1246,6 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     state.editingMarkerId = null
   }
 
-  function enablePinchZoom(stage: HTMLElement, image: HTMLImageElement): void {
-    const pointers: Record<number, PointerEvent> = {}
-    const song = currentSong()
-    let scale = Math.max(1, Math.min(3.5, Number(song.imageScale) || 1))
-    let pinchActive = false
-    let pinchDistance = 0
-    let pinchScale = scale
-    image.style.transform = `scale(${scale})`
-
-    stage.addEventListener('pointerdown', (event) => {
-      try { stage.setPointerCapture(event.pointerId) } catch { /* ignore */ }
-      pointers[event.pointerId] = event
-    })
-    stage.addEventListener('pointermove', (event) => {
-      if (!pointers[event.pointerId]) return
-      pointers[event.pointerId] = event
-      const pts = Object.values(pointers)
-      if (pts.length < 2) return
-      const distance = Math.hypot(pts[0].clientX - pts[1].clientX, pts[0].clientY - pts[1].clientY)
-      if (!pinchActive) {
-        pinchActive = true
-        pinchDistance = distance
-        pinchScale = scale
-      }
-      if (pinchDistance > 0) {
-        scale = Math.max(1, Math.min(3.5, pinchScale * (distance / pinchDistance)))
-        image.style.transform = `scale(${scale})`
-        pinchDistance = distance
-        pinchScale = scale
-      }
-    })
-    const clearPointer = (event: PointerEvent) => {
-      delete pointers[event.pointerId]
-      if (Object.keys(pointers).length < 2 && pinchActive) {
-        pinchActive = false
-        song.imageScale = scale
-        saveSongs()
-      }
-    }
-    stage.addEventListener('pointerup', clearPointer)
-    stage.addEventListener('pointercancel', clearPointer)
-    stage.addEventListener('dblclick', () => {
-      scale = 1
-      image.style.transform = 'scale(1)'
-      song.imageScale = 1
-      saveSongs()
-      setStatus('已恢复适应宽度')
-    })
-  }
-
   function createLogicalPageShell(unit: LogicalPageUnit, extraClass: string): HTMLElement {
     const section = document.createElement('section')
     section.className = `score-page logical-page ${extraClass}`
@@ -956,7 +1258,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     badge.className = 'page-label'
     badge.textContent = unit.pdfPageNum
       ? `第 ${unit.displayPageNum} / ${unit.totalDisplayPages} 页 · PDF #${unit.pdfPageNum}`
-      : `第 ${unit.displayPageNum} / ${unit.totalDisplayPages} 页`
+      : `第 ${unit.displayPageNum} / ${unit.totalDisplayPages} 页 · ${unit.pageName}`
 
     const markerLayer = document.createElement('div')
     markerLayer.className = 'marker-layer'
@@ -977,7 +1279,10 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     image.src = url
     stage.append(image)
     els.host.append(stage)
-    enablePinchZoom(stage, image)
+    stage.addEventListener('dblclick', () => {
+      const song = currentSong()
+      setZoomScale(song.zoomScale > 1.05 ? 1 : 1.25)
+    })
   }
 
   function appendMissingPage(page: ScorePage, index: number, message = '谱页文件不可用'): void {
@@ -1013,128 +1318,86 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     song: SongDocument,
     page: ScorePage,
     blob: Blob,
-    pageIndex: number,
     token: EpochToken,
     targetAnchor: RelativeAnchor | null,
   ): Promise<void> {
     const pdfjs = await getPdfJs()
     if (!epochGuard.isCurrent(token)) return
     const pdf = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise
-    let destroyed = false
-    const safeDestroy = () => {
-      if (destroyed) return
-      destroyed = true
+    if (!epochGuard.isCurrent(token)) {
       pdf.destroy().catch(() => {})
+      return
     }
-    epochGuard.registerCleanup(safeDestroy)
 
-    try {
-      if (!epochGuard.isCurrent(token)) return
-      if (page.pageCount !== pdf.numPages) {
-        page.pageCount = pdf.numPages
-        saveSongs()
-      }
+    if (page.pageCount !== pdf.numPages) {
+      page.pageCount = pdf.numPages
+      saveSongs()
+    }
 
-      // Rebuild song's full logical page index now that real PDF numPages is known
-      state.logicalUnits = buildLogicalPageIndex(song.pages)
-      refreshProgressDisplay()
-      updateResumeCapsule()
+    state.logicalUnits = buildLogicalPageIndex(song.pages)
+    refreshProgressDisplay()
+    updateResumeCapsule()
 
-      const firstPdfPage = await pdf.getPage(1)
-      if (!epochGuard.isCurrent(token)) return
-      const defaultViewport = firstPdfPage.getViewport({ scale: 1 })
-      const defaultRatio = defaultViewport.width / Math.max(1, defaultViewport.height)
+    const firstPdfPage = await pdf.getPage(1)
+    if (!epochGuard.isCurrent(token)) {
+      pdf.destroy().catch(() => {})
+      return
+    }
+    const defaultViewport = firstPdfPage.getViewport({ scale: 1 })
+    const defaultRatio = defaultViewport.width / Math.max(1, defaultViewport.height)
 
-      const pdfUnits = state.logicalUnits.filter((u) => u.pageId === page.id)
-      const wrappers = new Map<number, { shell: HTMLElement; frame: HTMLElement }>()
+    const pdfUnits = state.logicalUnits.filter((u) => u.pageId === page.id)
+    const frames = new Map<number, PdfFrameEntry>()
+    for (const unit of pdfUnits) {
+      const shell = createLogicalPageShell(unit, 'pdf-stage pdf-page-unit')
+      const frame = document.createElement('div')
+      frame.className = 'pdf-page-frame'
+      frame.style.aspectRatio = `${defaultRatio.toFixed(4)}`
+      shell.append(frame)
+      els.host.append(shell)
+      const pNum = unit.pdfPageNum || 1
+      frames.set(pNum, { pageNum: pNum, shell, frame })
+    }
 
-      for (const unit of pdfUnits) {
-        const shell = createLogicalPageShell(unit, 'pdf-stage pdf-page-unit')
-        const frame = document.createElement('div')
-        frame.className = 'pdf-page-frame'
-        frame.style.aspectRatio = `${defaultRatio.toFixed(4)}`
-        shell.append(frame)
-        els.host.append(shell)
-        wrappers.set(unit.pdfPageNum || 1, { shell, frame })
-      }
+    const mgr = new PdfRenderManager({
+      pdf,
+      pageName: page.name,
+      frames,
+      getRenderWidth: () => Math.max(320, els.scroll.clientWidth || window.innerWidth || 393),
+      radius: 2,
+      onFirstPageThumbnail: (canvas) => {
+        if (page.thumbnail) return
+        try {
+          const thumb = document.createElement('canvas')
+          const thumbW = 220
+          const thumbH = Math.max(1, Math.round(canvas.height * (thumbW / Math.max(1, canvas.width))))
+          thumb.width = thumbW
+          thumb.height = thumbH
+          thumb.getContext('2d')?.drawImage(canvas, 0, 0, thumbW, thumbH)
+          page.thumbnail = thumb.toDataURL('image/jpeg', 0.55)
+          song.updatedAt = Date.now()
+          saveSongs()
+          renderLibrary()
+        } catch { /* ignore headless/mocked canvas */ }
+      },
+    })
+    state.pdfManagers.set(page.id, mgr)
+    epochGuard.registerCleanup(() => {
+      mgr.destroy()
+      state.pdfManagers.delete(page.id)
+    })
 
-      // Render markers & immediately jump to target anchor BEFORE heavy canvas draws finish
-      renderMarkersOnScore()
-      if (targetAnchor && targetAnchor.pageId === page.id) {
-        restoreAnchorNow(targetAnchor)
-      }
+    renderMarkersOnScore()
+    if (targetAnchor && targetAnchor.pageId === page.id) {
+      restoreAnchorNow(targetAnchor)
+    }
 
-      // Prioritize rendering target anchor page first if present so user sees crisp content immediately
-      const order: number[] = []
-      const priorityPage = targetAnchor?.pageId === page.id && targetAnchor.pdfPageNum
-        ? Math.max(1, Math.min(pdf.numPages, targetAnchor.pdfPageNum))
-        : 1
-      order.push(priorityPage)
-      for (let p = 1; p <= pdf.numPages; p += 1) {
-        if (p !== priorityPage) order.push(p)
-      }
-
-      const dpr = Math.min(2, window.devicePixelRatio || 1)
-      for (let i = 0; i < order.length; i += 1) {
-        const pageNum = order[i]
-        if (!epochGuard.isCurrent(token)) return
-        if (i > 0 && i % 3 === 0) {
-          await new Promise<void>((resolve) => {
-            if ('requestIdleCallback' in window) {
-              (window as unknown as { requestIdleCallback(cb: () => void, opts?: { timeout: number }): void }).requestIdleCallback(() => resolve(), { timeout: 100 })
-            } else {
-              setTimeout(resolve, 0)
-            }
-          })
-        }
-        if (!epochGuard.isCurrent(token)) return
-        const pdfPage = pageNum === 1 ? firstPdfPage : await pdf.getPage(pageNum)
-        if (!epochGuard.isCurrent(token)) return
-
-        const base = pdfPage.getViewport({ scale: 1 })
-        const hostWidth = Math.max(320, els.scroll.clientWidth || window.innerWidth || 393)
-        const renderScale = Math.max(1, (hostWidth * dpr) / base.width)
-        const viewport = pdfPage.getViewport({ scale: renderScale })
-
-        const canvas = document.createElement('canvas')
-        canvas.className = 'pdf-canvas'
-        canvas.width = Math.ceil(viewport.width)
-        canvas.height = Math.ceil(viewport.height)
-        canvas.dataset.pdfPage = String(pageNum)
-        canvas.setAttribute('aria-label', `${page.name} 第 ${pageNum} 页`)
-
-        const entry = wrappers.get(pageNum)
-        if (!entry) continue
-        entry.frame.style.aspectRatio = `${(base.width / Math.max(1, base.height)).toFixed(4)}`
-        entry.frame.replaceChildren(canvas)
-
-        await pdfPage.render({ canvasContext: canvas.getContext('2d'), viewport }).promise
-        if (!epochGuard.isCurrent(token)) return
-
-        if (pageNum === 1 && !page.thumbnail) {
-          try {
-            const thumb = document.createElement('canvas')
-            const thumbW = 220
-            const thumbH = Math.max(1, Math.round(canvas.height * (thumbW / Math.max(1, canvas.width))))
-            thumb.width = thumbW
-            thumb.height = thumbH
-            thumb.getContext('2d')?.drawImage(canvas, 0, 0, thumbW, thumbH)
-            page.thumbnail = thumb.toDataURL('image/jpeg', 0.55)
-            song.updatedAt = Date.now()
-            saveSongs()
-            renderLibrary()
-          } catch {
-            // ignore thumbnail capture failures on headless/mocked canvases
-          }
-        }
-      }
-
-      if (epochGuard.isCurrent(token) && targetAnchor && targetAnchor.pageId === page.id) {
-        restoreAnchorNow(targetAnchor)
-      }
-      void pageIndex
-    } finally {
-      safeDestroy()
+    const initialFocusPage = targetAnchor?.pageId === page.id && targetAnchor.pdfPageNum
+      ? Math.max(1, Math.min(pdf.numPages, targetAnchor.pdfPageNum))
+      : 1
+    await mgr.updateVisiblePages([initialFocusPage])
+    if (epochGuard.isCurrent(token) && targetAnchor && targetAnchor.pageId === page.id) {
+      restoreAnchorNow(targetAnchor)
     }
   }
 
@@ -1207,11 +1470,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     state.api = api
     const rendered = new Promise<boolean>((resolve) => {
       let settled = false
-      const finish = (ok: boolean) => {
-        if (settled) return
-        settled = true
-        resolve(ok)
-      }
+      const finish = (ok: boolean) => { if (settled) return; settled = true; resolve(ok) }
       api.renderFinished.on(() => finish(true))
       api.error.on(() => finish(false))
       window.setTimeout(() => finish(false), 12000)
@@ -1240,10 +1499,13 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     state.logicalUnits = buildLogicalPageIndex(song.pages)
     const preferredAnchor = song.lastAnchor || song.resume?.anchor || null
     state.activeAnchor = preferredAnchor ? { ...preferredAnchor } : null
-    state.currentUnitKey = preferredAnchor ? makeUnitKey(preferredAnchor.pageId, preferredAnchor.pdfPageNum) : (state.logicalUnits[0]?.unitKey ?? null)
+    state.currentUnitKey = preferredAnchor
+      ? makeUnitKey(preferredAnchor.pageId, preferredAnchor.pdfPageNum)
+      : (state.logicalUnits[0]?.unitKey ?? null)
     refreshProgressDisplay()
     updateResumeCapsule()
     renderMarkerListInDrawer()
+    applyReadingModeAndZoomUi()
 
     if (!song.pages.length) {
       els.host.innerHTML = '<div class="empty-score"><strong>还没有谱页</strong><p>点击右上角「导入」，一次选择多张图片或 PDF。</p></div>'
@@ -1271,41 +1533,34 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
           if (blob) appendImagePage(page, blob, unit)
           else { failedPages += 1; appendMissingPage(page, index) }
         } else if (page.type === 'pdf') {
-          if (blob) await appendPdfPage(song, page, blob, index, token, preferredAnchor)
+          if (blob) await appendPdfPage(song, page, blob, token, preferredAnchor)
           else { failedPages += 1; appendMissingPage(page, index) }
         } else if (page.type === 'gp' || page.type === 'musicxml' || page.type === 'alphatex') {
           if (page.type === 'alphatex' || blob) {
             const ok = await appendVectorPage(page, blob, unit, token)
-            if (!ok) {
-              failedPages += 1
-              appendMissingPage(page, index, '谱面渲染失败，请重新导入文件')
-            }
-          } else {
-            failedPages += 1
-            appendMissingPage(page, index, '矢量谱文件不可用')
-          }
+            if (!ok) { failedPages += 1; appendMissingPage(page, index, '谱面渲染失败，请重新导入文件') }
+          } else { failedPages += 1; appendMissingPage(page, index, '矢量谱文件不可用') }
         } else {
           failedPages += 1
           appendMissingPage(page, index, '暂不支持此谱页格式')
         }
       } catch (error) {
         failedPages += 1
-        const msg = error instanceof Error ? error.message : '文件可能已损坏'
-        appendMissingPage(page, index, `加载失败：${msg}`)
+        appendMissingPage(page, index, `加载失败：${error instanceof Error ? error.message : '文件可能已损坏'}`)
       }
     }
 
     if (!epochGuard.isCurrent(token)) return failedPages
 
     state.logicalUnits = buildLogicalPageIndex(song.pages)
+    applyReadingModeAndZoomUi()
     renderMarkersOnScore()
     renderMarkerListInDrawer()
     updateResumeCapsule()
     hideBootFallback()
 
-    const totalPages = state.logicalUnits.length
     setStatus(
-      `${totalPages} 页谱面已打开${failedPages ? `，${failedPages} 页需要重新导入` : ''}`,
+      `${state.logicalUnits.length} 页谱面已打开${failedPages ? `，${failedPages} 页需要重新导入` : ''}`,
       failedPages > 0,
     )
 
@@ -1319,6 +1574,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       state.lastViewportW = els.scroll.clientWidth
       state.lastViewportH = els.scroll.clientHeight
       refreshProgressDisplay()
+      syncVisiblePdfWindows()
     })
 
     return failedPages
@@ -1330,10 +1586,10 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     els.tuning.value = song.tuning || 'Standard'
     els.capo.value = String(song.capo || 0)
     els.defaultBpm.value = String(song.defaultBpm || 90)
+    els.tagsInput.value = (song.tags || []).join(', ')
   }
 
   function setSong(song: SongDocument): void {
-    // Before switching away, persist current song's active anchor if valid
     const prev = currentSong()
     if (prev && prev.id !== song.id && state.activeAnchor && state.activeAnchor.songId === prev.id) {
       prev.lastAnchor = { ...state.activeAnchor }
@@ -1465,22 +1721,32 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       })
     })
 
+    const allTags = collectAllTags(state.songs)
+    if (state.libraryTag && !allTags.includes(state.libraryTag)) state.libraryTag = null
+    els.libraryTagStrip.innerHTML = allTags.length
+      ? `<button type="button" class="tag-pill ${!state.libraryTag ? 'active' : ''}" data-tag-filter="">全部标签</button>` +
+        allTags.map((tag) => `<button type="button" class="tag-pill ${state.libraryTag === tag ? 'active' : ''}" data-tag-filter="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`).join('')
+      : ''
+    els.libraryTagStrip.querySelectorAll<HTMLButtonElement>('[data-tag-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.libraryTag = btn.dataset.tagFilter || null
+        renderLibrary()
+      })
+    })
+
     revokeThumbnailUrls()
-    const query = state.libraryQuery.trim().toLowerCase()
-    let songs = state.songs.filter((song) => !query || [song.title, song.author, song.tuning].filter(Boolean).join(' ').toLowerCase().includes(query))
-    if (state.libraryFilter === 'favorite') songs = songs.filter((s) => s.favorite)
-    if (state.libraryFilter === 'recent') songs = [...songs].sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0)).slice(0, 12)
+    const songs = filterLibrarySongs(state.songs, state.libraryQuery, state.libraryFilter, state.libraryTag)
 
     els.libraryList.innerHTML = songs.map((song) => `
       <button type="button" class="library-item ${song.id === current.id ? 'active' : ''}" data-song-id="${escapeHtml(song.id)}">
         <span class="library-thumb" data-song-thumb="${escapeHtml(song.id)}"><span>${song.favorite ? ICONS.starFilled : ICONS.music}</span></span>
         <span class="library-copy">
           <strong>${escapeHtml(song.title)}</strong>
-          <small>${countSongLogicalPages(song.pages)} 页 · ${escapeHtml(song.tuning || 'Standard')}${song.capo ? ` · Capo ${song.capo}` : ''} · ${song.defaultBpm || 90} BPM${song.markers.length ? ` · ${song.markers.length} 个标记` : ''}</small>
+          <small>${countSongLogicalPages(song.pages)} 页 · ${escapeHtml(song.tuning || 'Standard')}${song.capo ? ` · Capo ${song.capo}` : ''} · ${song.defaultBpm || 90} BPM${song.tags?.length ? ` · ${escapeHtml(song.tags.slice(0, 2).join('/'))}` : ''}${song.markers.length ? ` · ${song.markers.length} 标记` : ''}</small>
         </span>
         <span class="library-arrow">${ICONS.chevronRight}</span>
       </button>
-    `).join('') || '<div class="library-empty">没有找到曲目</div>'
+    `).join('') || '<div class="library-empty">没有找到匹配曲目</div>'
 
     els.libraryList.querySelectorAll<HTMLButtonElement>('[data-song-id]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -1570,11 +1836,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
 
   function movePage(pageId: string, delta: number): void {
     const song = currentSong()
-    const index = song.pages.findIndex((p) => p.id === pageId)
-    const next = index + delta
-    if (index < 0 || next < 0 || next >= song.pages.length) return
-    ;[song.pages[index], song.pages[next]] = [song.pages[next], song.pages[index]]
-    song.updatedAt = Date.now()
+    if (!reorderSongPages(song, pageId, delta)) return
     saveSongs()
     renderLibrary()
     void renderSong(song)
@@ -1583,12 +1845,17 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   function removePage(pageId: string): void {
     const song = currentSong()
     if (song.pages.length <= 1) { setStatus('至少保留一页谱面', true); return }
-    const index = song.pages.findIndex((p) => p.id === pageId)
-    const page = song.pages[index]
-    if (!page || !window.confirm('移到最近删除？')) return
-    song.pages.splice(index, 1)
-    state.trash.unshift({ id: uid('trash'), kind: 'page', songId: song.id, page, index, deletedAt: Date.now() })
-    song.updatedAt = Date.now()
+    if (!window.confirm('移到最近删除？')) return
+    const result = removeSongPageSafely(song, pageId)
+    if (!result) return
+    state.trash.unshift({
+      id: uid('trash'),
+      kind: 'page',
+      songId: song.id,
+      page: result.removedPage,
+      index: result.removedIndex,
+      deletedAt: Date.now(),
+    })
     saveSongs()
     renderLibrary()
     void renderSong(song)
@@ -1610,11 +1877,11 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   }
 
   function openImportPreview(files: File[]): void {
-    state.pendingFiles = [...files].sort((l, r) => l.name.localeCompare(r.name, undefined, { numeric: true, sensitivity: 'base' }))
+    state.pendingFiles = sortFilesNaturally(files)
     els.importCount.textContent = String(state.pendingFiles.length)
     const labels: Record<PageSourceKind, string> = { image: '图片谱', pdf: 'PDF', gp: 'Guitar Pro', musicxml: 'MusicXML', alphatex: 'AlphaTex' }
     els.importFileList.innerHTML =
-      '<div class="import-sort-hint">已按文件名中的数字自动排序</div>' +
+      '<div class="import-sort-hint">已按文件名中的数字自动自然排序</div>' +
       state.pendingFiles.map((file, idx) => {
         const type = fileKind(file)
         return `<div class="import-file-row ${type ? '' : 'unsupported'}"><span>${idx + 1}</span><strong>${escapeHtml(file.name)}</strong><small>${type ? labels[type] : '不支持的格式'} · ${Math.round(file.size / 1024)} KB</small></div>`
@@ -1673,11 +1940,15 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       id: uid('song'),
       title,
       author: '',
+      tags: [],
       tuning: 'Standard',
       capo: 0,
       defaultBpm: 90,
       favorite: false,
       imageScale: 1,
+      zoomScale: 1,
+      readingMode: 'continuous',
+      runwayEnabled: true,
       note: '',
       coverBlobId: null,
       lastPageId: null,
@@ -1756,32 +2027,17 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   }
 
   async function toggleWakeLock(): Promise<void> {
-    if (state.wakeLock || state.keepAwake) {
-      if (state.wakeLock) await state.wakeLock.release().catch(() => {})
-      state.wakeLock = null
-      state.keepAwake = false
-      window.JuitarAndroid?.setKeepScreenOn?.(false)
+    if (state.keepAwakeManual) {
+      state.keepAwakeManual = false
+      await applyKeepAwake(autoScroll.getSnapshot().phase === 'scrolling')
       els.wakeLock.textContent = '保持屏幕常亮'
       setStatus('已关闭屏幕常亮')
       return
     }
-    if (window.JuitarAndroid?.setKeepScreenOn) {
-      window.JuitarAndroid.setKeepScreenOn(true)
-      state.keepAwake = true
-      els.wakeLock.textContent = '关闭屏幕常亮'
-      setStatus('屏幕将保持常亮')
-      return
-    }
-    const nav = navigator as Navigator & { wakeLock?: { request(type: 'screen'): Promise<{ release(): Promise<void> }> } }
-    if (!nav.wakeLock) { setStatus('当前设备不支持屏幕常亮', true); return }
-    try {
-      state.wakeLock = await nav.wakeLock.request('screen')
-      state.keepAwake = true
-      els.wakeLock.textContent = '关闭屏幕常亮'
-      setStatus('屏幕将保持常亮')
-    } catch (error) {
-      setStatus(`无法开启屏幕常亮：${error instanceof Error ? error.message : String(error)}`, true)
-    }
+    state.keepAwakeManual = true
+    await applyKeepAwake(true)
+    els.wakeLock.textContent = '关闭屏幕常亮'
+    setStatus('屏幕将保持常亮')
   }
 
   async function exportZip(): Promise<void> {
@@ -1798,11 +2054,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     for (let i = 0; i < song.pages.length; i += 1) {
       const page = song.pages[i]
       const blob = page.blobId ? await blobStore.readBlob(page.blobId) : null
-      if (blob) {
-        files[`pages/${String(i + 1).padStart(3, '0')}-${page.name.replace(/[\\/]/g, '_')}`] = new Uint8Array(await blob.arrayBuffer())
-      } else if (page.type !== 'alphatex') {
-        missingPages.push(page.name || `第 ${i + 1} 页`)
-      }
+      if (blob) files[`pages/${String(i + 1).padStart(3, '0')}-${page.name.replace(/[\\/]/g, '_')}`] = new Uint8Array(await blob.arrayBuffer())
+      else if (page.type !== 'alphatex') missingPages.push(page.name || `第 ${i + 1} 页`)
     }
     files['manifest.json'] = new TextEncoder().encode(JSON.stringify({
       app: 'Juitar',
@@ -1817,10 +2070,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
 
     if (window.JuitarAndroid?.exportFile) {
       const started = window.JuitarAndroid.exportFile(fileName, 'application/zip', bytesToBase64(zipped))
-      if (started) {
-        setStatus('请选择保存备份的位置…')
-        return
-      }
+      if (started) { setStatus('请选择保存备份的位置…'); return }
     }
 
     const blobBytes = new Uint8Array(zipped.byteLength)
@@ -1842,20 +2092,13 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       const decoder = new TextDecoder()
       if (!files['manifest.json'] || !files['song.json']) throw new Error('不是 Juitar 备份文件')
       const manifest = JSON.parse(decoder.decode(files['manifest.json'])) as {
-        app?: string
-        schemaVersion?: number
-        pageCount?: number
-        missingPages?: string[]
-        coverMissing?: boolean
+        app?: string; schemaVersion?: number; pageCount?: number; missingPages?: string[]; coverMissing?: boolean
       }
-      if (manifest.app !== 'Juitar' || Number(manifest.schemaVersion) > SCHEMA_VERSION) {
-        throw new Error('备份版本不兼容')
-      }
+      if (manifest.app !== 'Juitar' || Number(manifest.schemaVersion) > SCHEMA_VERSION) throw new Error('备份版本不兼容')
       const songData = JSON.parse(decoder.decode(files['song.json'])) as { title?: string; pages?: ScorePage[] }
       if (!songData.title || !Array.isArray(songData.pages)) throw new Error('备份曲目结构无效')
-      if (manifest.pageCount != null && Number(manifest.pageCount) !== songData.pages.length) {
-        throw new Error('备份谱页数量不一致，文件可能已损坏')
-      }
+      if (manifest.pageCount != null && Number(manifest.pageCount) !== songData.pages.length) throw new Error('备份谱页数量不一致，文件可能已损坏')
+
       const baseTitle = `${songData.title}（恢复）`
       let restoredTitle = baseTitle
       let suffix = 2
@@ -1870,15 +2113,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         imported.coverBlobId = uid('cover')
         const coverBytes = new Uint8Array(files[coverPath].byteLength)
         coverBytes.set(files[coverPath])
-        await blobStore.saveBlob(
-          imported.coverBlobId,
-          new File([coverBytes], coverPath.endsWith('.png') ? 'cover.png' : 'cover.jpg', {
-            type: coverPath.endsWith('.png') ? 'image/png' : 'image/jpeg',
-          }),
-        )
-      } else {
-        imported.coverBlobId = null
-      }
+        await blobStore.saveBlob(imported.coverBlobId, new File([coverBytes], coverPath.endsWith('.png') ? 'cover.png' : 'cover.jpg', { type: coverPath.endsWith('.png') ? 'image/png' : 'image/jpeg' }))
+      } else imported.coverBlobId = null
 
       for (let i = 0; i < imported.pages.length; i += 1) {
         const source = imported.pages[i]
@@ -1889,24 +2125,16 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
         const path = Object.keys(files).find((name) => name.startsWith(prefix))
         if (path) {
           page.blobId = uid('blob')
-          const mime = page.type === 'image'
-            ? `image/${page.name.toLowerCase().endsWith('.png') ? 'png' : 'jpeg'}`
-            : page.type === 'pdf'
-              ? 'application/pdf'
-              : 'application/octet-stream'
+          const mime = page.type === 'image' ? `image/${page.name.toLowerCase().endsWith('.png') ? 'png' : 'jpeg'}` : page.type === 'pdf' ? 'application/pdf' : 'application/octet-stream'
           const pageBytes = new Uint8Array(files[path].byteLength)
           pageBytes.set(files[path])
           await blobStore.saveBlob(page.blobId, new File([pageBytes], page.name, { type: mime }))
-        } else if (page.type !== 'alphatex') {
-          page.blobId = null
-        }
+        } else if (page.type !== 'alphatex') page.blobId = null
         restoredPages.push(page)
       }
 
-      const remapPageId = (anchor: RelativeAnchor | null): RelativeAnchor | null => {
-        if (!anchor) return null
-        return { ...anchor, pageId: oldToNewPageId.get(anchor.pageId) || restoredPages[0]?.id || anchor.pageId }
-      }
+      const remapPageId = (anchor: RelativeAnchor | null): RelativeAnchor | null =>
+        anchor ? { ...anchor, pageId: oldToNewPageId.get(anchor.pageId) || restoredPages[0]?.id || anchor.pageId } : null
       imported.pages = restoredPages
       imported.lastPageId = imported.lastPageId ? (oldToNewPageId.get(imported.lastPageId) || restoredPages[0]?.id || null) : (restoredPages[0]?.id || null)
       imported.lastAnchor = remapPageId(imported.lastAnchor)
@@ -1918,10 +2146,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       setSong(imported)
       closeLibrary()
       await renderSong(imported, true)
-
-      const missing = Array.isArray(manifest.missingPages)
-        ? manifest.missingPages.length
-        : imported.pages.filter((p) => p.type !== 'alphatex' && !p.blobId).length
+      const missing = Array.isArray(manifest.missingPages) ? manifest.missingPages.length : imported.pages.filter((p) => p.type !== 'alphatex' && !p.blobId).length
       const coverMissing = Boolean(manifest.coverMissing && !imported.coverBlobId)
       const warnings: string[] = []
       if (missing) warnings.push(`${missing} 页文件缺失`)
@@ -1934,13 +2159,16 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
 
   function setImmersive(enabled: boolean): void {
     state.immersive = enabled
+    if (enabled) setToolsPanelOpen(false)
     document.documentElement.classList.toggle('immersive-mode', enabled)
     els.exitImmersiveBtn.hidden = !enabled
     els.immersive.innerHTML = enabled ? `${ICONS.exitFullscreen}<span>退出沉浸</span>` : `${ICONS.fullscreen}<span>沉浸模式</span>`
+    updatePageTurnRunway()
     scheduleAnchorRestoreOnResize()
   }
 
   function openLibrary(): void {
+    setToolsPanelOpen(false)
     closeNotes()
     renderLibrary()
     els.library.classList.add('open')
@@ -1955,6 +2183,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   }
 
   function openNotes(): void {
+    setToolsPanelOpen(false)
     closeLibrary()
     renderMarkerListInDrawer()
     els.noteDrawer.classList.add('open')
@@ -2000,9 +2229,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     requestAnimationFrame(() => { els.newSongName.focus(); els.newSongName.select() })
   }
 
-  function closeNewSong(): void {
-    els.newSongModal.hidden = true
-  }
+  function closeNewSong(): void { els.newSongModal.hidden = true }
 
   async function createNewSong(): Promise<void> {
     const title = els.newSongName.value.trim() || '我的新曲子'
@@ -2039,11 +2266,15 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       id: uid('song'),
       title,
       author: '',
+      tags: [],
       tuning: 'Standard',
       capo: 0,
       defaultBpm: 90,
       favorite: false,
       imageScale: 1,
+      zoomScale: 1,
+      readingMode: 'continuous',
+      runwayEnabled: true,
       note: '',
       coverBlobId: null,
       lastPageId: page.id,
@@ -2107,6 +2338,12 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     }, 45)
   }
 
+  function handleUserScrollInterrupt(): void {
+    if (autoScroll.notifyUserScroll()) {
+      setStatus('检测到手动滚动，自动滚谱已让位')
+    }
+  }
+
   function handleScroll(): void {
     if (state.isRestoringAnchor) return
     const curW = els.scroll.clientWidth
@@ -2117,15 +2354,28 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     }
     state.lastViewportW = curW
     state.lastViewportH = curH
+
+    // Detect non-programmatic scroll jump during active auto-scroll
+    if (!autoScroll.isProgrammaticScroll() && autoScroll.getSnapshot().phase === 'scrolling') {
+      if (Math.abs(els.scroll.scrollTop - state.lastAutoScrollTop) > 10) {
+        handleUserScrollInterrupt()
+      }
+    }
+
     captureAndRecordCurrentAnchor(false)
+    window.clearTimeout(state.pdfWindowTimer)
+    state.pdfWindowTimer = window.setTimeout(syncVisiblePdfWindows, 80)
   }
 
   function handleLandscapeSwipe(event: TouchEvent): void {
-    if (!document.documentElement.classList.contains('landscape-mode') || !state.swipeStart || !event.changedTouches?.[0]) return
+    if (!state.swipeStart || !event.changedTouches?.[0]) return
     const touch = event.changedTouches[0]
     const dx = touch.clientX - state.swipeStart.x
     const dy = touch.clientY - state.swipeStart.y
     state.swipeStart = null
+    const isPaged = currentSong().readingMode === 'paged'
+    const isLandscape = document.documentElement.classList.contains('landscape-mode')
+    if (!isLandscape && !isPaged) return
     if (Math.abs(dx) < 48 || Math.abs(dx) <= Math.abs(dy)) return
     stepPage(dx < 0 ? 1 : -1)
   }
@@ -2159,6 +2409,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     setStatus(`已切换为${THEME_LABELS[next]}`)
   })
   els.immersive.addEventListener('click', () => { closeLibrary(); setImmersive(!state.immersive) })
+  els.quickImmersiveBtn.addEventListener('click', () => setImmersive(!state.immersive))
   els.exitImmersiveBtn.addEventListener('click', () => setImmersive(false))
   els.wakeLock.addEventListener('click', () => { void toggleWakeLock() })
   els.renameSong.addEventListener('click', openRenameSong)
@@ -2183,6 +2434,37 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     els.trashPanel.hidden = !els.trashPanel.hidden
     if (!els.trashPanel.hidden) renderTrash()
   })
+
+  // Reader tools & hands-free controls
+  els.readerToolsBtn.addEventListener('click', () => setToolsPanelOpen(!state.toolsOpen))
+  els.autoScrollToggleBtn.addEventListener('click', () => {
+    if (currentSong().readingMode === 'paged') setReadingMode('continuous')
+    setToolsPanelOpen(false)
+    if (autoScroll.isActiveOrPaused()) autoScroll.stop()
+    else autoScroll.startWithCountdown(3)
+  })
+  q('#asSpeedDown').addEventListener('click', () => autoScroll.adjustSpeed(-6))
+  q('#asSpeedUp').addEventListener('click', () => autoScroll.adjustSpeed(6))
+  q('#scrollSpeedDown').addEventListener('click', () => autoScroll.adjustSpeed(-6))
+  q('#scrollSpeedUp').addEventListener('click', () => autoScroll.adjustSpeed(6))
+  els.autoScrollPauseBtn.addEventListener('click', () => autoScroll.pauseManual())
+  els.autoScrollResumeBtn.addEventListener('click', () => autoScroll.resume())
+  els.autoScrollStopBtn.addEventListener('click', () => autoScroll.stop())
+
+  els.readingModeToggle.addEventListener('click', () => {
+    setReadingMode(currentSong().readingMode === 'paged' ? 'continuous' : 'paged')
+  })
+  els.runwayToggleBtn.addEventListener('click', () => {
+    const song = currentSong()
+    song.runwayEnabled = !song.runwayEnabled
+    saveSongs()
+    applyReadingModeAndZoomUi()
+    setStatus(song.runwayEnabled ? '已开启翻页预备跑道' : '已关闭翻页预备跑道')
+  })
+  els.pageTurnRunway.addEventListener('click', () => stepPage(1))
+  els.zoomInBtn.addEventListener('click', () => setZoomScale((currentSong().zoomScale || 1) + 0.25))
+  els.zoomOutBtn.addEventListener('click', () => setZoomScale((currentSong().zoomScale || 1) - 0.25))
+  els.zoomResetBtn.addEventListener('click', () => setZoomScale(1))
 
   q('#cancelNewSong').addEventListener('click', closeNewSong)
   q('#cancelNewSongBottom').addEventListener('click', closeNewSong)
@@ -2209,6 +2491,10 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   const jumpToResume = () => {
     const resume = currentSong().resume
     if (!resume) return
+    if (resume.markerId) {
+      const m = currentSong().markers.find((item) => item.id === resume.markerId)
+      if (m) { m.practiceHits = Math.max(1, (m.practiceHits || 1) + 1); saveSongs(); renderHeatmapRail() }
+    }
     restoreAnchorNow(resume.anchor)
     if (resume.markerId) pulseMarker(resume.markerId)
     setStatus('已回到续练标记位置')
@@ -2232,23 +2518,25 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   q('#bpmUp').addEventListener('click', () => setBpm(state.bpm + 5))
 
   els.scroll.addEventListener('scroll', handleScroll, { passive: true })
+  els.scroll.addEventListener('wheel', handleUserScrollInterrupt, { passive: true })
   els.scroll.addEventListener('touchstart', (e) => {
-    if (document.documentElement.classList.contains('landscape-mode') && e.touches?.[0]) {
-      state.swipeStart = { x: e.touches[0].clientX, y: e.touches[0].clientY }
-    }
+    handleUserScrollInterrupt()
+    if (e.touches?.[0]) state.swipeStart = { x: e.touches[0].clientX, y: e.touches[0].clientY }
   }, { passive: true })
   els.scroll.addEventListener('touchend', handleLandscapeSwipe, { passive: true })
   els.noteEditor.addEventListener('input', saveNote)
 
-  for (const field of [els.author, els.tuning, els.capo, els.defaultBpm]) {
+  for (const field of [els.author, els.tuning, els.capo, els.defaultBpm, els.tagsInput]) {
     field.addEventListener('input', () => {
       const song = currentSong()
       song.author = els.author.value
       song.tuning = els.tuning.value
       song.capo = Math.max(0, Math.min(24, Number(els.capo.value) || 0))
       song.defaultBpm = Math.max(40, Math.min(240, Number(els.defaultBpm.value) || 90))
+      song.tags = parseTagsInput(els.tagsInput.value)
       song.updatedAt = Date.now()
       saveSongs()
+      renderLibrary()
     })
   }
 
@@ -2266,6 +2554,23 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
 
   const onWindowResize = () => scheduleAnchorRestoreOnResize()
   window.addEventListener('resize', onWindowResize)
+
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'hidden') {
+      autoScroll.notifyBackground()
+      captureAndRecordCurrentAnchor(true)
+      void applyKeepAwake(false)
+    } else if (document.visibilityState === 'visible') {
+      if (state.keepAwakeManual) void applyKeepAwake(true)
+      if (state.activeAnchor) restoreAnchorNow(state.activeAnchor)
+    }
+  }
+  const onPageHide = () => {
+    autoScroll.notifyBackground()
+    captureAndRecordCurrentAnchor(true)
+  }
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('pagehide', onPageHide)
 
   const onAndroidExportResult = (event: Event) => {
     const detail = (event as CustomEvent<{ status?: string; message?: string }>).detail || {}
@@ -2295,13 +2600,15 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   }
   window.addEventListener('android-incoming-file', openIncomingAndroidFile)
 
+  // Android back key hierarchy: immersive mode FIRST, then modals/tools/drawers
   window.handleAndroidBack = () => {
+    if (state.immersive) { setImmersive(false); return true }
     if (!els.markerModal.hidden) { closeMarkerModal(); return true }
     if (!els.importModal.hidden) { closeImportPreview(); return true }
     if (!els.newSongModal.hidden) { closeNewSong(); return true }
+    if (state.toolsOpen) { setToolsPanelOpen(false); return true }
     if (els.noteDrawer.classList.contains('open')) { closeNotes(); return true }
     if (els.library.classList.contains('open')) { closeLibrary(); return true }
-    if (state.immersive) { setImmersive(false); return true }
     return false
   }
 
@@ -2321,17 +2628,35 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
       logicalUnits: [...state.logicalUnits],
       songs: state.songs,
       theme: state.theme,
+      immersive: state.immersive,
+      readingMode: currentSong().readingMode,
+      zoomScale: currentSong().zoomScale,
+      autoScroll: autoScroll.getSnapshot(),
     }),
+    getPdfMetrics: () => {
+      const first = state.pdfManagers.values().next().value as PdfRenderManager | undefined
+      return first ? first.getMetrics() : null
+    },
     renderCurrentSong: () => renderSong(currentSong()),
     restoreAnchorNow,
     addMarkerAtCurrentSpot,
+    startAutoScroll: (sec = 3) => autoScroll.startWithCountdown(sec),
+    stopAutoScroll: () => autoScroll.stop(),
+    setZoomScale,
+    setReadingMode,
+    setImmersive,
     destroy: () => {
+      autoScroll.destroy()
       epochGuard.flushCleanups()
       destroyApi()
+      for (const mgr of state.pdfManagers.values()) mgr.destroy()
+      state.pdfManagers.clear()
       revokeObjectUrls()
       revokeThumbnailUrls()
       resizeObserver?.disconnect()
       window.removeEventListener('resize', onWindowResize)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('pagehide', onPageHide)
       window.removeEventListener('android-export-result', onAndroidExportResult)
       window.removeEventListener('android-incoming-file', openIncomingAndroidFile)
     },

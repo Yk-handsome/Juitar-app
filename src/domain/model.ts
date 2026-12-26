@@ -1,5 +1,5 @@
 export const SCHEMA_VERSION = 3 as const
-export const APP_VERSION = '0.3.0-r2'
+export const APP_VERSION = '0.3.0-r3'
 
 export const STORAGE_KEYS = {
   songs: 'juitar:songs:v3',
@@ -14,6 +14,7 @@ export const STORAGE_KEYS = {
 
 export type PageSourceKind = 'image' | 'pdf' | 'gp' | 'musicxml' | 'alphatex'
 export type ThemeMode = 'light' | 'dark' | 'lowlight'
+export type ReadingMode = 'continuous' | 'paged'
 
 export interface AnchorRegion {
   relTop: number
@@ -37,6 +38,7 @@ export interface PageMarker {
   label: string
   note: string
   bpm?: number
+  practiceHits?: number
   createdAt: number
   updatedAt: number
 }
@@ -80,11 +82,15 @@ export interface SongDocument {
   id: string
   title: string
   author: string
+  tags: string[]
   tuning: string
   capo: number
   defaultBpm: number
   favorite: boolean
   imageScale: number
+  zoomScale: number
+  readingMode: ReadingMode
+  runwayEnabled: boolean
   note: string
   coverBlobId?: string | null
   lastPageId: string | null
@@ -145,11 +151,15 @@ export function createDefaultSong(now = Date.now()): SongDocument {
     id: 'song-default',
     title: DEFAULT_TITLE,
     author: 'Juitar 原创热身练习',
+    tags: ['热身', '标准调弦'],
     tuning: 'Standard',
     capo: 0,
     defaultBpm: 90,
     favorite: false,
     imageScale: 1,
+    zoomScale: 1,
+    readingMode: 'continuous',
+    runwayEnabled: true,
     note: '',
     coverBlobId: null,
     lastPageId: 'page-default',

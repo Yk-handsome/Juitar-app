@@ -51,11 +51,15 @@ describe('Real workspace entry integration (Scenario A: 10-page PDF page 7 marke
         id: 'song-ten-pdf',
         title: 'juitar-r0-ten-pages',
         author: '',
+        tags: ['测试'],
         tuning: 'Standard',
         capo: 0,
         defaultBpm: 90,
         favorite: false,
         imageScale: 1,
+        zoomScale: 1,
+        readingMode: 'continuous',
+        runwayEnabled: true,
         note: '',
         coverBlobId: null,
         lastPageId: 'page-pdf-1',
@@ -117,6 +121,15 @@ describe('Real workspace entry integration (Scenario A: 10-page PDF page 7 marke
     expect(root2.querySelector('#resumeCapsuleBar')?.hasAttribute('hidden')).toBe(false)
     expect(ws2.getState().activeAnchor?.pdfPageNum).toBe(7)
     expect(ws2.getState().activeAnchor?.relY).toBeCloseTo(0.5, 2)
+
+    // Verify Difficulty Heatmap rail & Page-Turn Runway + Android back exits immersive first
+    expect(root2.querySelectorAll('.heatmap-pip')).toHaveLength(1)
+    ws2.setReadingMode('paged')
+    expect(root2.querySelector('#pageTurnRunway')?.hasAttribute('hidden')).toBe(false)
+    ws2.setImmersive(true)
+    expect(ws2.getState().immersive).toBe(true)
+    expect(window.handleAndroidBack?.()).toBe(true)
+    expect(ws2.getState().immersive).toBe(false)
 
     ws2.destroy()
   })
