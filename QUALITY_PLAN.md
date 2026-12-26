@@ -1,236 +1,54 @@
-# Juitar 产品闭环计划与验收矩阵
+# Juitar 质量规范、验收矩阵与后续路线图
 
-## 产品目标
+## 1. 产品目标与核心质量标准
 
-Juitar 是本地优先的移动吉他谱夹。完整用户流程是：
+Juitar 是本地优先的离线手机吉他谱夹与练琴工具。核心体验闭环为：
 
-导入曲谱 → 归入曲目 → 连续看谱 → 记录笔记 → 恢复上次位置 → 导出备份 → 换设备恢复。
+**首次短练习上手 → 导入并整理多格式谱页 → 低干扰精准看谱与双手离屏 → 真实小节慢速循环与隔天续练 → 跨曲零串写数据保护 → 真实可带走备份与跨环境哈希校验恢复。**
 
-产品优先级：看谱连续性、数据安全、手机可靠性。
+## 2. 自动化与实测验证矩阵
 
-## 当前能力
+### 第一层：真实入口与核心模块自动化测试（Vitest + Release Verify）
 
-- 图片多页曲目：已完成，393×873 HTML 已验证。
-- PDF 本地渲染：已完成，PDF.js canvas 和 worker 已打包。
-- GP、GPX、MusicXML：已完成，alphaTab 真实谱面已验证。
-- 曲目重命名、收藏、最近打开：已完成。
-- 谱页排序、删除、最近删除恢复：已完成。
-- ZIP 导出和恢复：已完成。
-- 屏幕常亮、横屏沉浸、横屏翻页：已完成。
-- Android 返回键、文件关联、单文件/多文件分享入口：已接入。
-- 稳定 release keystore：已完成。
+全部测试 100% 覆盖真实运行入口与有效模块（零死代码测试）：
 
-## 三层测试
+- `src/app/workspace.integration.test.ts`：真实工作台挂载、导入、锚点与旋屏/切曲回归
+- `src/domain/migrations.test.ts`：旧版存储迁移、备份快照、回滚与重复启动幂等
+- `src/services/pdfIndexService.test.ts` & `pdfRenderManager.test.ts`：PDF 1..N 内页索引、可见窗口调度与远页画布回收
+- `src/services/positionAnchorService.test.ts`：相对锚点换算与旋屏/缩放稳定定位
+- `src/services/pageOrderService.test.ts`：自然排序、重排/删页锚点映射、标签筛选与难点热区
+- `src/services/autoScrollService.test.ts`：拿琴倒数、手动介入让位、前后台暂停恢复
+- `src/services/playbackService.test.ts` & `practiceSegmentService.test.ts`：60/90/120 BPM 原速与倍率、真实小节 tick 映射、A–B 循环、同曲多播放器独占隔离、练习片段
+- `src/services/backupService.test.ts` & `consistencyService.test.ts`：ZIP SHA-256 校验、旧 ZIP/缺页/损坏/重名/XSS/配额回滚、共享 Blob 保护与跨曲防串写
+- `src/services/onboardingService.test.ts` & `epochGuard.test.ts`：原创示例跳过/恢复、收尾卡、同曲多版本标识与 epoch 防过期回调
 
-### HTML 固定视口
+### 第二层：浏览器真实视口端到端验证（Edge Headless CDP）
 
-每次 UI 修改验证 393×873 和 874×394：
+- **场景 A（十页 PDF 旋屏与恢复）**：真实 1..10 内页导航、第 7 页中段标记+笔记、`393×873 ↔ 874×394` 旋屏/切曲/删前置页/冷重启定位偏差 ≤ 屏高 10%（实测 ≤ 0.05%）。
+- **场景 B（真实播放与隔天续练）**：60/90/120 BPM 与降速推进比例核验、变速/变拍号/反复记号 A–B 循环 ≥ 3 遍、同曲多可播放页与静态页隔离、冷启动绝对不自动出声、1 步直达续练。
+- **场景 C（双手持琴与长 PDF 治理）**：乱序多图自然排序、手调页序、缩放、沉浸模式与倒数滚谱、手动滚轮即时让位零争抢、30 页长 PDF 峰值高清画布受控回收。
+- **场景 D（跨曲防串写与迁移回滚）**：两首迥异曲目 10 次交替编辑快切、渲染中离开、回收站删改恢复与冷重启零串写零丢失。
+- **场景 E（备份恢复与异常边界）**：Android 真实 SAF 导出 ZIP 跨独立环境还原 100% 原始文件 SHA-256 一致 + 六类异常边界全通过。
+- **五视口三主题与可访问性**：`393×873`、`874×394`、`360×640`、`768×1024`、`1280×800` 零遮挡零溢出，浅色/深色/低光护谱三态主题 + 大字模式、窄竖屏底栏热区与单行速度胶囊、底部安全区 Toast、全站零 Emoji 与可访问名称审计。
 
-- 默认真实六线谱。
-- 多图导入预览。
-- 曲目切换。
-- 谱页跳转和排序。
-- 笔记抽屉。
-- 重命名、收藏、最近筛选。
-- ZIP 导出和恢复。
-- 最近删除恢复。
-- PDF.js 本地多页 canvas 渲染。
-- Android worker/worklet/PDF worker 资源检查。
-- 横屏翻页。
+### 第三层：Android 模拟器深度系统验证（`Medium_Phone_API_37.0`）
 
-### Android 模拟器
+- 隔离测试包 `com.juitar.app.dev` 与正式包 `com.juitar.app` 共存、同测试签名连续升级（R2→R3→R4→R5→R6→RC1）、`apksigner verify` v2/v3 签名核验；
+- 3 次冷启动耗时（原始值与中位数）、离线 alphaTab/PDF.js worker/SoundFont 零报错（`JuitarWeb` 日志核验）；
+- 真实 `ACTION_CREATE_DOCUMENT` SAF 取消与保存外部存储 `/sdcard/Download/` 验证；
+- 明确区分 Intent 注册核查与真实跨应用 `ACTION_VIEW` / `ACTION_SEND` / `ACTION_SEND_MULTIPLE`（`content://` + `FLAG_GRANT_READ_URI_PERMISSION`）收发；
+- API 35+ Edge-to-Edge `WindowInsets` 顶部状态栏安全区、真实系统软键盘（`mInputShown=true`）`adjustResize` 不遮挡输入区、`FLAG_KEEP_SCREEN_ON` 开关与系统 BACK 键层级。
 
-当前 AVD：Medium_Phone_API_37.0。
+## 3. RC1 隔离边界与已知限制（如实单列）
 
-验证：
+- **隔离测试 APK vs 正式发布 APK**：当前重构阶段所有构建与验证产物均为独立隔离测试包 `com.juitar.app.dev`（仓库外测试签名与仓库外输出目录），严禁覆盖已跟踪的 `release-apk/Juitar-v0.2.1-arm64.apk` 或触碰正式发布签名。正式发版需待最终授权后独立执行发布流程。
+- **Guitar Pro 二进制样本（`.gp3` / `.gp4` / `.gp5` / `.gpx`）**：仓库及本地暂缺可授权再分发的二进制 GP 测试样本，已验证 AlphaTex 与 MusicXML 真实播放器链路、文件导入过滤与离线 alphaTab 引擎就绪；二进制 GP 实测待补入授权样本后专项复核，绝不以 AlphaTex/MusicXML 冒充 GP 实测结论。
+- **第三方商业 App 分享链路（如微信 / QQ）**：模拟器未安装微信等第三方商业 App，暂未在模拟器直接测微信分享；已使用同等安全模型的独立 `ContentProvider` + `FLAG_GRANT_READ_URI_PERMISSION` 验证 Android 跨应用单/多文件接收协议。
+- **真机实测（`verify:device`）**：本阶段未获真机授权，严格未运行真机脚本；真机覆盖升级、厂商 WebView 差异与微信分享列入发版前真机验证清单。
 
-- APK 安装和启动。
-- alphaTab worker 和 PDF worker。
-- Android 返回键。
-- ACTION_VIEW 文件入口。
-- ACTION_SEND 分享入口。
-- 横屏和系统栏。
-- 文件选择器。
+## 4. 后续迭代路线图（按用户价值排序）
 
-### Android 真机
-
-验证：
-
-- 覆盖安装。
-- 文件管理器打开图片、PDF、GP。
-- 分享到 Juitar。
-- 屏幕常亮。
-- 返回键层级关闭。
-- 横屏翻页。
-- 大图片和多页 PDF。
-- 导入后数据持久化。
-
-## V0.2 数据安全
-
-已完成：
-
-- manifest.json 和 schemaVersion。
-- ZIP 格式校验。
-- ZIP 导入恢复。
-- 不完整 ZIP 的缺失谱页记录、恢复提示和错误页展示。
-- ZIP manifest 谱页数量校验，阻止损坏备份静默恢复。
-- 曲目和谱页最近删除。
-- 稳定 keystore。
-- 旧 Blob 数据回退读取。
-- Android 版本号和 APK v2/v3 签名。
-- 最近删除过期 Blob 和无主 Blob 自动回收。
-- 最近删除单条永久删除、二次确认和共享 Blob 保护。
-
-后续：
-
-- ZIP 同名冲突选择。
-- 数据迁移失败回滚。
-- 导出前完整性检查。
-
-## V0.3 曲库效率
-
-已完成：
-
-- 最近打开。
-- 收藏。
-- 搜索。
-- 曲目缩略图。
-- 谱页缩略图。
-- 重复谱页检测。
-- 谱页点击跳转。
-- 曲目缩略图、谱页缩略图。
-- 最近打开曲目卡片。
-- 多文件自然排序。
-- PDF 首页面缩略图。
-- 图片谱底部缩略图条。
-- GP/MusicXML 播放自动滚动。
-- Android 原生屏幕常亮。
-- 作者、调弦、变调夹、默认 BPM。
-- 曲目卡显示调弦、变调夹和默认 BPM。
-- 搜索支持曲名、作者和调弦。
-- 曲目封面替换、清除、曲库显示和 ZIP 备份恢复。
-- 批量导入按文件名自然排序。
-- 谱页重命名。
-- 空曲目引导页。
-
-后续：
-
-
-## V0.4 阅读体验
-
-已完成：
-- 每首曲目独立缩放比例。
-- 横屏左右滑动翻页。
-- 沉浸模式控件自动隐藏并在触摸后恢复。
-- PDF 渲染完成后主动释放 PDF.js 文档资源。
-
-后续：
-- 大 PDF 懒加载；当前已按每 3 页让出一次主线程。图片谱已启用原生懒加载和异步解码。
-
-## V0.5 Android 集成
-
-已接入：
-
-- ACTION_VIEW 文件入口。
-- ACTION_SEND / ACTION_SEND_MULTIPLE 分享入口。
-- 文件管理器“用 Juitar 打开”。
-- Android 返回键层级关闭。
-- 稳定 Activity 复用。
-
-待真机验证：
-
-- 微信或文件管理器真实分享。
-- 真机覆盖升级。
-- 应用启动恢复。
-- 系统状态栏沉浸。
-
-## 数据结构要求
-
-曲目需要保存：id、title、favorite、lastOpenedAt、lastPageId、lastScrollTop、note、pages。
-
-谱页需要保存：id、type、name、hash、blobId、order。
-
-任何结构变化必须增加 schema 版本、迁移逻辑，并用旧数据和 ZIP 恢复验证。
-
-## 发布门槛
-
-每次发布必须通过：
-
-npm run test
-npm run build
-npm run verify:all
-
-同时确认：
-
-- APK v2/v3 签名通过。
-- APK 包含 alphaTab worker。
-- APK 包含 PDF worker。
-- 393×873 HTML 回归通过。
-- 模拟器启动。
-- 真机项目已记录。
-- 工作区干净。
-- Git 已提交并推送。
-- APK 必须由当前工作树重新构建后再安装验证。
-- `npm run verify:release` 必须确认移动端导入入口、曲库抽屉、笔记抽屉和真实 `renderFinished` 运行时标记存在。
-- `npm run verify:release` 必须确认旧的假小节矩阵、练习统计和工作台标题没有进入构建产物。
-
-## v0.2.1 实际验收记录
-
-执行日期：2026-10-29。
-
-测试结果：
-
-- npm run test：3 个测试文件、8 个测试通过。
-- npm run build：Vite 生产构建通过。
-- npm run verify:release：发布资源完整。
-- npm run verify:android -- -Serial emulator-5554：Android smoke 通过。
-- versionCode=21。
-- versionName=0.2.1。
-
-模拟器已确认：
-
-- APK 增量安装成功。
-- Juitar Activity 启动。
-- alphaTab worker 和 worklet 存在。
-- PDF worker 存在。
-- 图片 VIEW 入口注册。
-- 多文件 SEND_MULTIPLE 入口注册。
-- WebView 页面无资源错误。
-
-后续真机专项：
-
-- 覆盖安装。
-- 文件管理器直接打开图片、PDF、GP。
-- 微信或文件管理器多文件分享。
-- 屏幕常亮。
-- Android 返回键层级关闭。
-- 横屏翻页。
-
-已完成真机首轮验证（设备 `79e64901` / `23116PN5BC`）：
-
-- `npm run verify:device` 通过，安装、启动、版本、Activity、VIEW/SEND_MULTIPLE 入口和 worker 资源检查通过。
-- 真机截图 `docs/screenshots/phone-debug/real-device-current.png` 显示真实 AlphaTex 六线谱和播放控制。
-- `JuitarWeb` 日志未出现 worker、PDF worker、WebView 资源或谱面错误。
-
-## 当前风险
-
-- 真机不持续连接：后续优先验证文件关联、分享和覆盖升级。
-- 模拟器桌面 ANR：以 Juitar Activity、WebView 日志和页面截图为准。
-- Android 权限差异：使用 content URI 和临时授权。
-- 大 PDF 内存占用：后续加入懒加载。
-- keystore 只保存在本机：发布时需要安全保存。
-- 老数据结构差异：继续通过 normalizeSongs 和 Blob 回退读取。
-
-## 模拟器与真机的职责
-
-模拟器是日常开发和自动回归的固定环境，负责验证 APK 能否安装启动、WebView 资源是否完整、alphaTab/PDF worker 是否可加载、Android 文件入口是否注册、返回键和基础布局是否正常。它适合每次改动后重复执行，结果稳定且可复现。
-
-真机是发布前的兼容性环境，负责验证真实文件管理器和微信分享、content URI 授权、厂商 WebView、屏幕常亮、状态栏沉浸、横屏切换、覆盖升级和实际触控体验。没有在线真机时，只能记录“待真机验证”，不能把模拟器截图当成真机结论。
-
-推荐的闭环顺序是：先运行 `npm run verify:all` 完成自动测试和模拟器 smoke；插入手机并确认 `adb devices -l` 出现目标序列号后，再运行 `npm run verify:android -- -Serial <序列号>` 做真机安装启动；最后按照 DEVELOPMENT.md 的真机清单手工验证文件导入、分享、横屏和常亮，并保存截图与日志。
-
-## 每轮工作顺序
-
-修改代码 → 固定视口验证 → 单元测试 → 生产构建 → APK 构建 → 模拟器或真机验证 → 更新本文件 → 提交并推送。
-
-
+1. **P0｜真机与第三方分享实测闭环**：在授权真机上完成微信/系统文件管理器单多文件分享、正式签名覆盖升级与长时间低电量/切后台稳定性复核。
+2. **P1｜授权 GP3/4/5/GPX 实战曲谱验证与多轨混音增强**：引入授权 GP 二进制样本覆盖推弦/滑音/多轨鼓贝斯静音独奏边界，补齐逐轨音量微调。
+3. **P2｜曲库级全量增量备份与冲突合并策略**：支持一键整库打包备份、导入时逐曲对比（保留原件 / 另存新版本 / 合并笔记）。
+4. **P3｜外接蓝牙翻页踏板与节拍器细分音色**：支持常见蓝牙翻页器键盘事件映射（PageUp/PageDown/方向键翻页与启停滚谱）以及三连音/重音拍细分节拍器。

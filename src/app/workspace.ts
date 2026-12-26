@@ -1128,7 +1128,14 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     els.play.classList.toggle('playing', snap.isPlaying)
     els.play.innerHTML = snap.isPlaying ? ICONS.pause : ICONS.play
     const ratioShort = `${snap.speedRatio.toFixed(2).replace(/\.00$/, '.0').replace(/(\.\d)0$/, '$1')}×`
-    els.bpm.textContent = `${snap.effectiveBpm} BPM · ${ratioShort}`
+    const narrowPortrait = window.innerWidth <= 430
+    els.bpm.textContent = narrowPortrait
+      ? `${snap.effectiveBpm}·${ratioShort}`
+      : `${snap.effectiveBpm} BPM · ${ratioShort}`
+    els.bpm.setAttribute(
+      'aria-label',
+      `速度 ${snap.effectiveBpm} BPM，倍率 ${ratioShort}，原速 ${snap.originalBpm} BPM，点击展开循环与变速练习面板`,
+    )
     els.tempoSummaryText.textContent = formatTempoSummary(snap.originalBpm, snap.speedRatio, snap.sectionBpm)
     els.barPositionText.textContent = `小节 ${snap.currentBarNumber} / ${snap.totalBars}`
     els.loopStartInput.max = String(Math.max(1, snap.totalBars))
@@ -1344,6 +1351,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
 
   function refreshProgressDisplay(): void {
     const total = state.logicalUnits.length
+    els.standDock.classList.toggle('single-page', total <= 1)
     if (total === 0) {
       els.progress.textContent = '暂无谱页'
       els.landscapePage.textContent = '0 / 0'
@@ -2948,6 +2956,13 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   function syncOrientationClass(): void {
     const landscape = window.innerWidth > window.innerHeight && window.innerHeight < 580
     document.documentElement.classList.toggle('landscape-mode', landscape)
+    const snap = playback.getSnapshot()
+    if (snap.activePageId) {
+      const ratioShort = `${snap.speedRatio.toFixed(2).replace(/\.00$/, '.0').replace(/(\.\d)0$/, '$1')}×`
+      els.bpm.textContent = window.innerWidth <= 430
+        ? `${snap.effectiveBpm}·${ratioShort}`
+        : `${snap.effectiveBpm} BPM · ${ratioShort}`
+    }
   }
 
   function scheduleAnchorRestoreOnResize(): void {

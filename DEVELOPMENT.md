@@ -1,305 +1,101 @@
 # Juitar 开发环境与完整开发流程
 
-这是 Juitar 的开发主文档。README 只负责入口导航；环境安装、日常开发、手机调试、APK 构建和发布流程都以本文为准。
+本文档记录 Juitar 重构后的模块化源码架构、本地环境配置、日常开发、隔离测试 APK 构建、模拟器验证与发布保护边界。
 
-## 1. 项目结构
+## 1. 模块化运行时架构
 
-当前运行时采用原生单页结构：
+真实运行入口为 `index.html` → `src/app/bootstrap.ts` → `src/app/workspace.ts`（旧单文件 `src/app.js`、`src/pdf-loader.js` 及未挂载的旧 Vue/Pinia 文件已于 R6 经零引用核实后彻底移除）：
 
-~~~text
-index.html
-├── src/app.js       原生 DOM、曲目/谱页模型、alphaTab、导入、谱夹、笔记抽屉和播放
-└── src/style.css    全屏看谱布局、悬浮控件和抽屉样式
-~~~
+- **域模型与迁移** (`src/domain/model.ts`, `src/domain/migrations.ts`)：统一 `schemaVersion: 3`，支持旧版 `localStorage` 与 v1/v2 ZIP 幂等兼容迁移，迁移前写入备份快照并在中途异常时自动回滚。
+- **阅读与定位** (`pdfIndexService.ts`, `pdfRenderManager.ts`, `positionAnchorService.ts`, `pageOrderService.ts`, `autoScrollService.ts`)：
+  - 多页 PDF 展开为真实内页 `1..N` 逻辑单元，仅渲染当前可见页及前后相邻页（`radius = 2`），远离视口的高清 canvas 主动释放并保留精确占位高度防止跳动；
+  - 全部标记、笔记跳转与上次位置均基于相对锚点 `(songId, pageId, pdfPageNum, relY, relX)`，旋屏、缩放、大字模式、谱页重排/删页及冷重启均稳定恢复；
+  - 拿琴倒数自动滚谱在检测到用户手势或滚轮时立即让位并暂停，提供一键恢复入口。
+- **真实播放与隔天续练** (`playbackService.ts`, `practiceSegmentService.ts`)：
+  - 基于 alphaTab `MidiTickLookup.masterBars` 的真实小节/tick 映射与真实原速/倍率控制（彻底消除固定 90 BPM 换算）；
+  - 同曲多个结构化谱页 + 静态页共存时强制单活跃播放器独占，切换目标/静态页/切曲时立即停止并销毁旧实例；
+  - 冷启动强制静默（`isPlaying === false`），点击续练胶囊或片段可一键还原 A–B 区间、速度倍率、预备拍与指法提醒。
+- **数据一致、备份恢复与新手体验** (`backupService.ts`, `consistencyService.ts`, `onboardingService.ts`, `epochGuard.ts`, `blobStore.ts`)：
+  - 每次备份 ZIP 写入原始文件 SHA-256 清单（`fileHashes`），导入时执行标识重映射、同名隔离（`（恢复）`）、缺失页部分恢复、损坏拒绝、路径穿越与 XSS 净化以及 `QuotaExceededError` 事务回滚；
+  - 跨曲快切通过 `applySongEditById` 与 `songSwitchEpoch`/`renderEpoch` 防止异步回调串写；回收站通过引用计数保护共享 Blob 不被误删。
+- **Android 原生外壳** (`android-lite/src/com/juitar/app/MainActivity.java`, `android-lite/AndroidManifest.xml`)：
+  - 通过 `WebView` + `shouldInterceptRequest` 离线拦截 `https://appassets.androidplatform.net/assets/`（完整映射 `.mjs` → `text/javascript`、`.wasm`、`.woff2`、`.json` 等 MIME）；
+  - 通过 `FrameLayout` + `OnApplyWindowInsetsListener` 同时处理 `systemBars() | displayCutout()` 与 `ime()`，保障 API 35+ Edge-to-Edge 状态栏不重叠且软键盘 `adjustResize` 完整推起输入区；
+  - 提供 `ACTION_CREATE_DOCUMENT` SAF 备份导出桥接（返回 `saved` / `cancelled` / `error` 三态）、`EXTRA_ALLOW_MULTIPLE = true` 多文件选择、`ACTION_VIEW` / `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 跨应用 `content://` 接收与 `FLAG_KEEP_SCREEN_ON` 屏幕常亮控制。
 
-核心视图：
+## 2. 开发工具链（仅在进程内按需配置）
 
-- 看谱：全宽连续显示当前曲目的多张图片谱、PDF 或 alphaTab 真谱页。
-- 笔记：默认隐藏的当前曲目底部抽屉，自动保存文本；阅读页码和滚动位置由 APP 自动记忆。
-- Android：android-lite/MainActivity.java 提供 WebView、资源拦截和系统文件选择器。
-
-参考项目位于 `F:/Code_listary/Juitar/reference project`：
-
-- `tuxguitar`：Java/Android 吉他谱编辑器和播放器，参考曲库抽屉、文件浏览、谱面滚动与播放入口的交互方式。
-- `vexflow`：浏览器 SVG/Canvas 五线谱渲染器，参考其固定版本、渲染器和可测试 HTML 示例组织方式；Juitar 当前 GP/MusicXML 主渲染仍使用本地 alphaTab。
-- `NoteLite`：Java 谱面/图像处理项目，参考导入文件、谱面缩放和离线数据处理思路；它不是 Juitar 的运行时依赖。
-
-## 2. 开发环境
-
-### Windows
-
-- Windows 10/11
-- PowerShell 7 或 Windows PowerShell
-- 仓库目录：F:/Code_listary/Juitar/Juitar-app
-
-### Web 工具链
-
-| 工具 | 要求 | 用途 |
+| 工具 | 验证版本 / 说明 | 用途 |
 |---|---|---|
-| Node.js | 推荐 Node 20+；当前验证 Node 24.21.0 | Vite、测试和脚本 |
-| npm | 当前验证 npm 11.19.0 | 依赖管理 |
-| Vite | 8.x | 开发服务器和生产构建 |
-| TypeScript | 6.x | 类型检查 |
-| Vitest | 4.x | 单元测试 |
-| alphaTab | 1.8.x | GP、MusicXML、AlphaTex 真谱渲染 |
+| Node.js / npm | Node 24.x / npm 11.x | Vite、Vitest、发布验证脚本 |
+| Vite / TypeScript / Vitest | Vite 8.x / TS 6.x / Vitest 4.x | 打包、类型检查、单元与集成测试 |
+| JDK | JDK 21 LTS（`javac`、`keytool`） | 编译 `MainActivity.java` 与签名管理 |
+| Android SDK | `platforms/android-37.0`、`build-tools/36.0.0`、`adb`、`emulator` | 隔离构建、签名验证与模拟器实测 |
+| AVD | `Medium_Phone_API_37.0` | 固定回归模拟器 |
 
-### 桌面 Tauri
+> 建议仅在当前 PowerShell 进程中临时设置 `JAVA_HOME`、`ANDROID_HOME`、`ANDROID_SDK_ROOT`，避免影响同机其他工具链（如 PlatformIO / ESP-IDF）。
 
-- Rust stable
-- Cargo
-- Tauri CLI 2.x
-- Windows MSVC linker 和 Windows SDK
-
-检查：
-
-~~~powershell
-rustc --version
-cargo --version
-npm run tauri -- --version
-~~~
-
-### Android
-
-当前验证环境：
-
-- ANDROID_SDK_ROOT=C:/Users/Yk/AppData/Local/Android/Sdk
-- Android platform：android-37.0
-- Build Tools：36.0.0
-- Platform-Tools：adb.exe
-- AVD：Medium_Phone_API_37.0
-- Java 17/21：javac、keytool
-
-检查：
-
-~~~powershell
-$env:ANDROID_SDK_ROOT = "$env:LOCALAPPDATA/Android/Sdk"
-adb version
-emulator -list-avds
-java -version
-javac -version
-~~~
-
-## 3. 首次安装
-
-~~~powershell
-git clone https://github.com/Yk-handsome/Juitar-app.git
-Set-Location F:/Code_listary/Juitar/Juitar-app
-npm install
-~~~
-
-网络中断时重试：
-
-~~~powershell
-npm install --no-audit --no-fund
-~~~
-
-不要删除 package-lock.json。
-
-## 4. 本地开发
-
-启动 Vite：
-
-~~~powershell
-npm run dev -- --host 127.0.0.1
-~~~
-
-访问：
-
-~~~text
-http://127.0.0.1:5173/
-~~~
-
-当前入口：
-
-- index.html：页面骨架和脚本引用。
-- src/app.js：唯一运行时入口。
-- src/style.css：布局和视觉。
-- public/alphatab/：alphaTab 主包、worker 和 worklet。
-- vite.config.ts：把 src/app.js 复制到 dist/src/app.js。
-
-### 直接双击 HTML
-
-file:// 模式会受到浏览器安全策略限制，alphaTab worker 不能可靠运行。现在直接双击 HTML 不会再是纯空白，而是显示说明卡片。查看真实六线谱请运行 npm run dev 或使用 APK。
-
-## 5. 导入谱页
-
-点击顶部“＋ 添加谱页”。
-
-| 类型 | 扩展名 | 行为 |
-|---|---|---|
-| 图片谱 | .png、.jpg、.jpeg | 全宽显示、滚动和缩放 |
-| PDF 谱 | .pdf | 本地 PDF.js 多页 canvas |
-| Guitar Pro | .gp3、.gp4、.gp5、.gpx | alphaTab 真谱 |
-| MusicXML | .xml、.musicxml | alphaTab 真谱 |
-
-图片谱不能自动得到小节结构；需要播放、调速和阅读位置时使用 GP 或 MusicXML。
-
-Android 文件选择器由 MainActivity.java 的 onShowFileChooser 提供：
-
-~~~powershell
-adb logcat -s JuitarWeb
-~~~
-
-## 6. alphaTab 真谱验收
-
-默认 AlphaTex：
-
-~~~text
-\title 'Californian Evening'
-\tempo 90
-. 0.6 2.5 2.4 1.3 0.2 0.1 | 3.6 2.5 0.4 0.3 0.2 3.1 |
-~~~
-
-验收信号：
-
-- 顶部状态显示“真实六线谱已渲染”。
-- scoreHost 内存在 alphaTab SVG。
-- 画面中出现六条横线、TAB 标记和品格数字。
-- 不允许用数字矩阵、手绘横线或占位谱面代替 alphaTab。
-
-## 7. 谱夹、笔记和播放
-
-1. 点击右上角“＋ 添加谱页”，选择图片、PDF、GP3/GP4/GP5、GPX 或 MusicXML。
-2. 图片和 PDF 直接全宽展示；GP/MusicXML 通过 alphaTab 渲染真实六线谱。
-3. 点击谱夹里的“＋ 新建曲子”，输入曲名即可创建一份内置 AlphaTex 六线谱模板；创建后立即打开并保存到谱夹。
-4. 导入的文件会写入 IndexedDB，文件名称和类型同步保存在 localStorage 的谱夹列表中。
-5. 点击右下角 📝 打开当前曲目的底部笔记抽屉，输入内容后自动保存。
-6. 点击右下角 📝 打开当前曲目的底部笔记抽屉，输入内容后自动保存。阅读位置由 APP 自动记忆。
-7. 只有 AlphaTex、GP 和 MusicXML 显示播放/BPM 悬浮药丸；图片和 PDF 不显示播放控件。
-
-## 8. 测试和构建
-
-单元测试：
-
-~~~powershell
-npm run test
-~~~
-
-生产构建：
-
-~~~powershell
-npm run build
-~~~
-
-桌面构建：
-
-~~~powershell
-npm run tauri:build
-~~~
-
-Android APK：
-
-~~~powershell
-$env:ANDROID_SDK_ROOT = "$env:LOCALAPPDATA/Android/Sdk"
-powershell -ExecutionPolicy Bypass -File android-lite/build.ps1
-~~~
-
-产物：
-
-~~~text
-release-apk/Juitar-v0.2.1-arm64.apk
-~~~
-
-签名验证：
-
-~~~powershell
-$bt = "$env:ANDROID_SDK_ROOT/build-tools/36.0.0"
-& "$bt/apksigner.bat" verify --verbose release-apk/Juitar-v0.2.1-arm64.apk
-~~~
-
-## 9. 手机调试
-
-连接手机并打开 USB 调试：
-
-~~~powershell
-adb devices -l
-~~~
-
-自动选择真实手机并执行 Android smoke：
+## 3. 日常开发与测试
 
 ```powershell
-npm run verify:device
+# 启动开发服务
+npm run dev -- --host 127.0.0.1
+
+# 运行全部真实入口与核心模块单元测试
+npm run test
+
+# 类型检查与生产构建（须保持 0 警告）
+npm run build
+
+# 离线资产与防回归发布校验
+npm run verify:release
 ```
 
-这个命令会排除 `emulator-*` 和 `sdk_gphone`；没有真实手机在线时会直接提示连接 USB 调试设备。
+## 4. 隔离测试 APK 构建与正式发布边界
 
-安装和启动：
+为防止本地开发/测试污染正式安装包或覆盖正式用户数据，Juitar 严格区分两类构建目标：
 
-~~~powershell
-adb install -r release-apk/Juitar-v0.2.1-arm64.apk
-adb shell am force-stop com.juitar.app
-adb shell monkey -p com.juitar.app 1
-~~~
+| 维度 | 本地隔离测试构建（默认） | 正式发布构建（需明确授权） |
+|---|---|---|
+| Application ID | `com.juitar.app.dev`（`aapt2 --rename-manifest-package`） | `com.juitar.app` |
+| 签名密钥 | 仓库外测试 keystore（通过 `JUITAR_KEYSTORE` 或 `-Keystore` 显式传入） | 独立正式发布 keystore（严禁入库或由测试脚本生成） |
+| 输出路径 | 仓库外证据目录或 `android-lite/build/` | 正式归档路径（受保护，测试脚本禁止写入 `release-apk/`） |
 
-截图和日志：
+单步构建隔离测试 APK：
 
-~~~powershell
-adb exec-out screencap -p > docs/screenshots/phone-debug/current.png
-adb logcat -s JuitarWeb
-~~~
+```powershell
+$env:JAVA_HOME = 'D:\jdk21\jdk-21.0.9'
+$env:ANDROID_SDK_ROOT = 'D:\C-D\Android\SDK'
+$env:JUITAR_KEYSTORE = '<out-of-repo-dev.keystore>'
+$env:JUITAR_KEYSTORE_PASSWORD = '<password>'
 
-实机证据：
+powershell -ExecutionPolicy Bypass -File android-lite/build.ps1 `
+  -SdkRoot $env:ANDROID_SDK_ROOT `
+  -ApplicationId com.juitar.app.dev `
+  -VersionCode 27 `
+  -VersionName 0.3.0-rc1.dev `
+  -Output '<out-of-repo-dir>\Juitar-v0.3.0-rc1-dev.apk'
+```
 
-- docs/screenshots/phone-debug/real-device-current.png：`23116PN5BC` 真机显示真实 AlphaTex 六线谱、顶栏、播放条和笔记入口。
-- docs/screenshots/phone-debug/after-fix.png：真实六线谱。
-- docs/screenshots/phone-debug/file-picker-fixed.png：系统文件选择器。
-- docs/screenshots/phone-debug/image-imported.png：图片谱导入结果。
-- docs/screenshots/phone-debug/direct-file3.png：直接 HTML 打开的说明界面。
+一键全流程隔离验证（测试 → 构建 → 隔离 APK → 发布校验 → 指定序列号模拟器冒烟）：
 
-## 10. 视觉验收
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/verify-all.ps1 `
+  -Serial emulator-5554 `
+  -SdkRoot $env:ANDROID_SDK_ROOT `
+  -Keystore $env:JUITAR_KEYSTORE `
+  -KeystorePassword $env:JUITAR_KEYSTORE_PASSWORD `
+  -ApplicationId com.juitar.app.dev `
+  -VersionCode 27 `
+  -VersionName 0.3.0-rc1.dev `
+  -Output '<out-of-repo-dir>\Juitar-v0.3.0-rc1-dev.apk' `
+  -Screenshot '<out-of-repo-dir>\android-smoke.png'
+```
 
-每次 UI 修改后检查：
+> 说明：`scripts/verify-all.ps1` 拒绝向 `release-apk/` 写入，且在缺少 `-Keystore` 或 `-Serial`（未加 `-SkipAndroidSmoke` 时）会明确报错退出，避免静默误选设备或误用正式密钥。真机脚本 `scripts/verify-real-device.ps1`（`npm run verify:device`）仅在获得设备授权后显式传入 `-Serial` 执行。
 
-1. 393×873 竖屏：40px 顶栏、谱面全宽、没有左右分屏或打卡模块。
-2. 笔记抽屉默认隐藏，打开后占底部约 35%，关闭后恢复全屏看谱。
-3. alphaTab 显示六条谱线和品格数字，并触发 `renderFinished`。
-4. 图片、PDF、GP5、MusicXML 至少各验证一次；图片/PDF 不显示播放药丸。
+## 5. 常见问题与排查
 
-完整截图和验收手册见 PRODUCT_SHOWCASE.md。
-
-当前额外回归项：
-
-- 浏览器实际打开开发页面，确认启动提示不会遮挡真实 alphaTab 六线谱。
-- 曲库中的自定义封面可以替换、清除，并保持封面优先于首张谱页缩略图。
-- 图片谱启用原生懒加载；多页 PDF 分段让出主线程并在完成后释放 PDF.js 文档资源。
-- 构建发布检查会阻止旧数字矩阵、练习统计和旧分屏 UI 回归。
-
-## 11. Git 版本流程
-
-~~~powershell
-git status
-git add <files>
-git commit -m "fix: describe the change"
-git tag -a v0.0.x -m "Juitar v0.0.x"
-git push origin main
-git push origin v0.0.x
-~~~
-
-当前版本：
-
-- v0.0.1：响应式工作台基线
-- v0.0.4：Android asset 路径准备
-- v0.0.5：Android WebView 包和模拟器证据
-- v0.0.6：最终 APK 和交付文档
-- v0.0.7：原生单页、真实 AlphaTex 六线谱
-- v0.0.8：Android 文件选择器、手机缩放和直接 HTML 兜底
-- v0.2.1：极简全屏谱夹、IndexedDB 导入、底部笔记抽屉和悬浮播放器
-
-## 12. 常见问题
-
-### 页面空白
-
-不要双击 HTML 验收 alphaTab。运行 npm run dev 或使用 APK。
-
-### 导入按钮无反应
-
-确认安装 v0.2.1 APK。Android 原生桥接必须包含 onShowFileChooser。
-
-### 真谱没有出现
-
-检查 public/alphatab/alphaTab.min.js、worker、public/font/ 和 new URL 生成的资源路径，确认状态变成“真实六线谱已渲染”。
-
-### 手机文字挤压
-
-确认运行的是原生单页入口，不是旧 Vue 分屏构建；重新执行 npm run build 或重新安装 APK。
-
+- **直接双击 `dist/index.html` 提示需通过服务/APK 打开**：浏览器 `file://` 协议限制 ES Module 与 Worker 加载，请使用 `npm run dev` / `npm run preview` 或 Android APK。
+- **Android WebView 日志排查**：使用 `adb -s <serial> logcat -T '<timestamp>' -s JuitarWeb '*:S'`（避免全局 `logcat -c` 清空其他调试上下文）。
+- **多设备连接**：所有验证脚本均要求显式 `-Serial <id>`，不会在多设备下自动猜测首台设备。
