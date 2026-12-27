@@ -16,6 +16,7 @@ import {
   type TrashEntry,
 } from '../domain/model'
 import { migrateLibraryFromStorage } from '../domain/migrations'
+import { seedBundledSongs } from '../services/bundledSongsService'
 import {
   dismissSampleSongs,
   formatWrapUpCapsuleText,
@@ -212,7 +213,7 @@ function fileKind(file: File): PageSourceKind | null {
   if (file.type === 'application/pdf' || name.endsWith('.pdf')) return 'pdf'
   if (/\.(gp3|gp4|gp5|gpx)$/i.test(name)) return 'gp'
   if (/\.(xml|musicxml)$/i.test(name) || file.type.includes('xml')) return 'musicxml'
-  if (name.endsWith('.atex') || file.type === 'text/x-alphatex') return 'alphatex'
+  if (name.endsWith('.atex') || name.endsWith('.alphatex') || file.type === 'text/x-alphatex') return 'alphatex'
   return null
 }
 
@@ -253,6 +254,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
   document.documentElement.classList.toggle('mobile-mode', isMobile)
 
   const migrated = migrateLibraryFromStorage(storage)
+  const seededLibrary = seedBundledSongs(migrated.songs, migrated.currentSongId, storage)
   const savedTheme = storage.getItem(STORAGE_KEYS.theme) as ThemeMode | null
   const initialTheme: ThemeMode = savedTheme && VALID_THEMES.includes(savedTheme) ? savedTheme : 'light'
   const savedFontScale = storage.getItem(STORAGE_KEYS.fontScale) as FontScaleMode | null
@@ -304,8 +306,8 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
     pendingMarkerAnchor: RelativeAnchor | null
     editingMarkerId: string | null
   } = {
-    songs: migrated.songs,
-    currentSongId: migrated.currentSongId,
+    songs: seededLibrary.songs,
+    currentSongId: seededLibrary.currentSongId,
     trash: migrated.trash,
     logicalUnits: [],
     currentUnitKey: null,
@@ -388,7 +390,7 @@ export function mountWorkspace(options: WorkspaceOptions): WorkspaceHandle {
           <span class="version-pill" id="songVersionPill" hidden></span>
         </div>
         <button type="button" class="import-button" id="importButton" aria-label="导入谱页文件" title="支持 JPG、PNG、PDF、GP3/4/5、GPX、MusicXML、AlphaTex">${ICONS.plus}<span>导入</span></button>
-        <input id="fileInput" type="file" hidden multiple accept=".jpg,.jpeg,.png,.pdf,.gp3,.gp4,.gp5,.gpx,.xml,.musicxml,.atex,image/jpeg,image/png,application/pdf,application/octet-stream,application/xml,text/xml,text/x-alphatex" />
+        <input id="fileInput" type="file" hidden multiple accept=".jpg,.jpeg,.png,.pdf,.gp3,.gp4,.gp5,.gpx,.xml,.musicxml,.atex,.alphatex,image/jpeg,image/png,application/pdf,application/octet-stream,application/xml,text/xml,text/x-alphatex" />
         <input id="zipInput" type="file" hidden accept=".zip,application/zip" />
         <input id="coverInput" type="file" hidden accept="image/jpeg,image/png,.jpg,.jpeg,.png" />
       </header>

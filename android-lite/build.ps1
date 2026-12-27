@@ -106,9 +106,15 @@ import shutil
 root = Path(r'''ROOT_PATH''')
 build = Path(r'''BUILD_PATH''')
 pkg = build / 'package'
+res_dir = pkg / 'res'
+if res_dir.exists(): shutil.rmtree(res_dir)
 with ZipFile(build / 'linked.apk') as z:
-    for name in ('AndroidManifest.xml', 'resources.arsc'):
-        (pkg / name).write_bytes(z.read(name))
+    for name in z.namelist():
+        if name in ('AndroidManifest.xml', 'resources.arsc') or name.startswith('res/'):
+            if name.endswith('/'): continue
+            target = pkg / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(z.read(name))
 assets = pkg / 'assets' / 'dist'
 if assets.exists(): shutil.rmtree(assets)
 shutil.copytree(root / 'dist', assets)
@@ -116,7 +122,7 @@ with ZipFile(build / 'base.apk', 'w') as z:
     for p in pkg.rglob('*'):
         if p.is_file():
             rel = p.relative_to(pkg).as_posix()
-            mode = ZIP_STORED if rel in ('AndroidManifest.xml', 'resources.arsc', 'classes.dex') else ZIP_DEFLATED
+            mode = ZIP_STORED if (rel in ('AndroidManifest.xml', 'resources.arsc', 'classes.dex') or (rel.startswith('res/') and rel.endswith('.png'))) else ZIP_DEFLATED
             z.write(p, rel, compress_type=mode)
 '@.Replace('ROOT_PATH', $root).Replace('BUILD_PATH', $build) | python -
 if ($LASTEXITCODE -ne 0) { throw 'APK_PACKAGE_FAILED' }

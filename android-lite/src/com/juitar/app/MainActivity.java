@@ -189,7 +189,7 @@ public final class MainActivity extends Activity {
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
         if (lower.endsWith(".pdf")) return "application/pdf";
         if (lower.endsWith(".musicxml") || lower.endsWith(".xml")) return "application/xml";
-        if (lower.endsWith(".atex")) return "text/x-alphatex";
+        if (lower.endsWith(".atex") || lower.endsWith(".alphatex")) return "text/x-alphatex";
         return "application/octet-stream";
     }
 
